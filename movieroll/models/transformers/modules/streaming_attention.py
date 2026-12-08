@@ -41,10 +41,6 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-# FlashAttention-3 is resolved on first use instead of at import time: it is built from `hopper/` and needs an
-# sm90 GPU, so importing it eagerly made this module -- and every entry point that reaches it -- unusable on
-# A100 / RTX 4090 / RTX 5090. The absence is reported at the call site, the same way
-# `utils/flash_attn_no_pad.py` already treats its v3 wrapper.
 _fa3_kernels = None
 
 
@@ -87,8 +83,6 @@ def set_attention_backend(name):
             import sageattention  # noqa: F401
         except ImportError as e:
             raise ImportError("--attention-backend sage needs the `sageattention` package (SageAttention 2)") from e
-    # Resolve the FlashAttention-3 kernels now rather than at the first attention call, so a missing Hopper
-    # kernel is reported while the arguments are being parsed instead of mid-rollout.
     if name == "fa3":
         _load_fa3()
     _attention_backend = name

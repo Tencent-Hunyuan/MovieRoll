@@ -27,8 +27,6 @@ try:
     from flash_attn import flash_attn_varlen_qkvpacked_func, flash_attn_func
     from flash_attn.bert_padding import pad_input, unpad_input
 except Exception:
-    # Resolved at the call site like the v3 wrapper below, so that importing this module (and everything that
-    # reaches `fa3_output`, which needs no kernel at all) does not require FlashAttention-2 to be installed.
     flash_attn_varlen_qkvpacked_func = None
     flash_attn_func = None
     pad_input = None
