@@ -277,6 +277,14 @@ HunyuanVideo-1.5 480p T2V
 
 [![Star History Chart](https://api.star-history.com/svg?repos=Tencent-Hunyuan/MovieRoll&type=Date)](https://star-history.com/#Tencent-Hunyuan/MovieRoll&Date)
 
+<a id="community-contributors"></a>
+
+## 🤝 社区贡献者
+
+<a href="https://github.com/Tencent-Hunyuan/MovieRoll/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=Tencent-Hunyuan/MovieRoll" alt="社区贡献者" />
+</a>
+
 <a id="license"></a>
 
 ## 📄 License

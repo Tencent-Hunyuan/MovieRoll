@@ -280,6 +280,14 @@ Contributions are welcome! Before opening a Pull Request, please read the [contr
 
 [![Star History Chart](https://api.star-history.com/svg?repos=Tencent-Hunyuan/MovieRoll&type=Date)](https://star-history.com/#Tencent-Hunyuan/MovieRoll&Date)
 
+<a id="community-contributors"></a>
+
+## 🤝 Community Contributors
+
+<a href="https://github.com/Tencent-Hunyuan/MovieRoll/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=Tencent-Hunyuan/MovieRoll" alt="Community contributors" />
+</a>
+
 <a id="license"></a>
 
 ## 📄 License
