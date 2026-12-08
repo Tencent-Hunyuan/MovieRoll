@@ -206,6 +206,7 @@ Common inference options are listed below. `--model` (or `--dit-weight`) is requ
 --num-videos-per-prompt 1          # videos per prompt, each with its own noise
 --output-type video                # video (mp4), pt (decoded tensor) or latent (distilled only)
 --output-dir ./outputs             # where the videos are written
+--stream-playback false            # write each chunk as it is finalized, so the mp4 plays while generating (distilled, t2v only)
 ```
 
 Example `--prompt-csv` files, single- and multi-event, for the base and distilled models, are in [`example/`](./example).

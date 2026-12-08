@@ -204,6 +204,7 @@ python generate_movieroll.py \
 --shard-world 8                    # FSDP 分片组大小；必须整除卡数（不足 8 张卡时设成卡数）
 --num-videos-per-prompt 1          # 每条 prompt 生成几个视频，每个视频的噪声都不同
 --output-type video                # video（mp4）、pt（解码后的张量）或 latent（仅 distilled）
+--stream-playback false            # 每个 chunk 定稿即解码写出，生成过程中即可播放（仅 distilled、纯文生视频）
 --output-dir ./outputs             # 视频的输出目录
 ```
 
