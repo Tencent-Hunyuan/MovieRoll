@@ -47,7 +47,7 @@ def _reject(path, line, message):
     raise ValueError(f"{path}:{line}: {message}")
 
 
-def _check_header(pmt_path, names, event_cols):
+def _check_header(pmt_path, names, event_cols, has_global=False, has_input_image=False):
     """Check the header names one sample's columns; return the columns every row must carry."""
     line = 1
     missing = [name for name in ("index", "seed") if name not in names]
@@ -60,7 +60,12 @@ def _check_header(pmt_path, names, event_cols):
         )
     if not event_cols and "prompt" not in names:
         _reject(pmt_path, line, f"the header lacks a `prompt` or `event_<N>` column; it has {names}")
-    return ["index", "seed"] + (event_cols if event_cols else ["prompt"])
+    read_cols = ["index", "seed"] + (event_cols if event_cols else ["prompt"])
+    if event_cols and has_global:
+        read_cols.extend(["global_content_prompt", "global_quality_prompt"])
+    if has_input_image:
+        read_cols.append("input_image")
+    return read_cols
 
 
 def _check_index(pmt_path, line, index):
@@ -119,7 +124,7 @@ def read_prompt_csv(pmt_path):
         _has_events = len(_event_cols) >= 1
         # Optional image-to-video column; an empty cell means the row has no input image
         _has_input_image = 'input_image' in fnames
-        _read_cols = _check_header(pmt_path, fnames, _event_cols)
+        _read_cols = _check_header(pmt_path, fnames, _event_cols, _has_global, _has_input_image)
         _prompts = []
         _seeds = []
         _indexs = []
@@ -142,8 +147,8 @@ def read_prompt_csv(pmt_path):
             _input_images.append(os.path.join(os.path.dirname(pmt_path), _image) if _image else None)
             _csv_name.append((parent_dir, file_name))
             if _has_events:
-                g_content = line.get('global_content_prompt', '').strip() if _has_global else ''
-                g_quality = line.get('global_quality_prompt', '').strip() if _has_global else ''
+                g_content = (line.get('global_content_prompt') or '').strip() if _has_global else ''
+                g_quality = (line.get('global_quality_prompt') or '').strip() if _has_global else ''
                 composed = []
                 for ec in _event_cols:
                     e_raw = line[ec].strip()
