@@ -59,6 +59,7 @@ from movieroll.commons.profiles import (
     load_model_dir,
 )
 from movieroll.commons.streaming_config import StreamingConfig
+from movieroll.models.autoencoders.streaming_decode import StreamingChunkDecoder
 from movieroll.models.autoencoders.streaming_vae import decode_latent_chunks_streaming
 from movieroll.models.autoencoders.vae_loader import load_vae
 from movieroll.models.text_encoders import PROMPT_TEMPLATE
@@ -86,6 +87,7 @@ from movieroll.commons.parallel_states import (
     nccl_info,
 )
 from movieroll.utils.prompt_csv import read_prompt_csv
+from movieroll.utils.streaming_video_writer import FragmentedMp4Writer
 from movieroll.utils.torch_utils import PRECISION_TO_TYPE
 
 gc.set_threshold(7000, 100, 100)
@@ -183,6 +185,11 @@ def parse_args(argv=None):
     parser.add_argument('--output-type', type=str, default='video', choices=['video', 'pt', 'latent'],
                         help="video = mp4; pt = decoded tensor as .pt; latent = undecoded latents as .pt "
                              "(distilled only)")
+    parser.add_argument('--stream-playback', type=str_to_bool, nargs='?', const=True, default=False,
+                        help="Decode and write each chunk as the rollout finalizes it, so the mp4 is playable "
+                             "while the video is still being generated, and remux it to a plain mp4 at the end. "
+                             "distilled chain, video output, text-to-video only; it decodes chunk by chunk on the "
+                             "saving rank, so it cannot be combined with --vae-parallel-mode.")
 
     # ---- weights ----
     parser.add_argument('--model', type=str, default=None,
@@ -274,6 +281,17 @@ def parse_args(argv=None):
         # The base pipeline rescales its output as if it were pixels, (x / 2 + 0.5).clamp(0, 1), on the
         # latent branch too, which destroys the latents; only distilled can export them.
         raise ValueError("--output-type latent is only supported with --sampling-mode distilled")
+    if args.stream_playback:
+        if args.sampling_mode != "distilled":
+            raise ValueError("--stream-playback is implemented for the distilled chain only")
+        if args.output_type != "video":
+            raise ValueError("--stream-playback writes an mp4, so it needs --output-type video")
+        if args.vae_parallel_mode != "none":
+            # The streaming decode is a per-chunk call on the saving rank, not the VAE group's collective.
+            raise ValueError(
+                "--stream-playback decodes one chunk at a time on the saving rank and cannot use "
+                f"--vae-parallel-mode {args.vae_parallel_mode}"
+            )
     if args.seed is None:
         args.seed = args.global_seed
 
@@ -497,6 +515,36 @@ def _streaming_decode_and_save(args, vae, device, latents, save_path):
     _save_sample(args, video, save_path)
 
 
+class _StreamPlayback:
+    """Decode and write each finalized chunk, so the file plays while the rollout continues."""
+
+    def __init__(self, args, vae, device, width, height, save_path, video_index):
+        if args.num_videos_per_prompt > 1:
+            stem, extension = os.path.splitext(str(save_path))
+            save_path = f"{stem}_v{video_index}{extension}"
+        self.path = save_path
+        self.frames_written = 0
+        self._decoder = StreamingChunkDecoder(
+            vae, vae_dtype=PRECISION_TO_TYPE[str(args.vae_precision)], device=device
+        )
+        self._writer = FragmentedMp4Writer(save_path, (width, height), fps=args.video_fps)
+
+    def on_chunk(self, chunk_index, latent_chunk):
+        self.frames_written += self._writer.write_chunk(self._decoder.decode(latent_chunk))
+
+    def close(self):
+        try:
+            self._writer.close()
+        finally:
+            self._decoder.close()
+
+    def abort(self):
+        try:
+            self._decoder.close()
+        finally:
+            self._writer.abort()
+
+
 def _save_sample(args, video, save_path, n_rows=1):
     """Write one decoded sample according to --output-type (`latent` never reaches here)."""
     # Replace the EXTENSION, never a substring: an output dir, csv name or index containing "mp4" would
@@ -575,6 +623,11 @@ def _check_input_images(args, input_images):
     if missing:
         raise FileNotFoundError(f"{len(missing)} input image(s) not found, e.g. {missing[0]}")
     if any(with_image):
+        if args.stream_playback:
+            # The i2v anchor is output chunk 0 and is never finalized by the rollout loop, so it would be
+            # missing from the streamed file.
+            raise ValueError("--stream-playback does not support image-to-video yet; drop --input-image or the "
+                             "input_image column")
         _check_i2v_video_length(args.video_length, args.chunk_size)
 
 
@@ -776,19 +829,37 @@ def sample_validation(args, device, vae, text_encoder, model,
             rollout_generator = torch.Generator(device="cpu").manual_seed(current_seed)
             # a loop and not a batch: see --num-videos-per-prompt's help for why N cannot be batched inside
             for video_index in range(args.num_videos_per_prompt):
-                result = pipeline.execute(
-                    mode=RollingMode.SAMPLING,
-                    prompt=prompt,
-                    event_prompts=list(event_composed),
-                    height=target_height,
-                    width=target_width,
-                    video_length=target_length,
-                    denoising_step_list=denoising_step_list,
-                    context_noise=context_noise,
-                    generator=rollout_generator,
-                    multitask_type=mask_type,
-                    cond_latents=cond_latents,
-                )
+                # Streaming playback needs the destination before the rollout starts, so the path and the
+                # saver guard are computed here; the non-streaming path below is untouched.
+                playback = None
+                if args.stream_playback and dp_rank < total_samples and nccl_info.rank_within_spgroup == 0:
+                    playback = _StreamPlayback(
+                        args, vae, device, target_width, target_height,
+                        _build_save_path(args, use_fixed_prompt, csv_file_name, index, dp_rank, sidx),
+                        video_index,
+                    )
+                try:
+                    result = pipeline.execute(
+                        mode=RollingMode.SAMPLING,
+                        prompt=prompt,
+                        event_prompts=list(event_composed),
+                        height=target_height,
+                        width=target_width,
+                        video_length=target_length,
+                        denoising_step_list=denoising_step_list,
+                        context_noise=context_noise,
+                        generator=rollout_generator,
+                        multitask_type=mask_type,
+                        cond_latents=cond_latents,
+                        on_chunk=playback.on_chunk if playback is not None else None,
+                    )
+                except Exception:
+                    if playback is not None:
+                        playback.abort()
+                    raise
+                if playback is not None:
+                    playback.close()
+                    logger.info(f'dp_rank {dp_rank} streamed {playback.frames_written} frames to {playback.path}')
                 # with i2v the input frame is output chunk 0, so the latents cover the whole video either way
                 latents = result.generated_latents
                 # The dp guard and the `_v{N}` naming below are duplicated in the base branch; change both
@@ -804,7 +875,9 @@ def sample_validation(args, device, vae, text_encoder, model,
                     if args.num_videos_per_prompt > 1:
                         stem, extension = os.path.splitext(str(save_path))
                         save_path = f"{stem}_v{video_index}{extension}"
-                if args.output_type == "latent":
+                if playback is not None:
+                    pass  # written chunk by chunk already; the latents are not decoded a second time
+                elif args.output_type == "latent":
                     if is_saver:
                         torch.save(latents.cpu(), os.path.splitext(str(save_path))[0] + ".pt")
                         logger.info(f'dp_rank {dp_rank} saved distilled latents to {save_path}')

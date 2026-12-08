@@ -604,6 +604,7 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
         event_timestamps: Optional[List[List[float]]] = None,
         generator: Optional[torch.Generator] = None,
         multitask_type: Optional[str] = None,
+        on_chunk: Optional[Callable[[int, torch.Tensor], None]] = None,
     ) -> RollingResult:
         """Execute one rolling trajectory and return typed state."""
         training_mode = mode in (
@@ -949,6 +950,10 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
                 is_global_last = state.num_decoded_chunks == num_chunks - 1
                 clean_chunk = self.rolling_queue.pop_clean_chunk()
                 state.finalized_chunks.append(clean_chunk)
+                if on_chunk is not None:
+                    # After the append, so the callback runs once the chunk is final and cannot perturb the cache;
+                    # the chunk is read-only for the callback.
+                    on_chunk(len(state.finalized_chunks) - 1, clean_chunk.detach())
                 if mode is RollingMode.I2V_ANCHOR_GENERATION:
                     anchor = clean_chunk[:, :, :1].detach().clone()
                     return anchor
