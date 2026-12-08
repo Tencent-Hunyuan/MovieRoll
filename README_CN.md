@@ -86,7 +86,7 @@ MovieRoll 是一个从 Base 到少步数 Distilled 模型的长视频生成框�
 **当前原生推理入口暂不支持 CPU offload。** 后续将增加支持，以便在消费级 GPU 上进行推理。
 
 ```bash
-git clone https://github.com/Tencent-Hunyuan/MovieRoll.git && cd MovieRoll
+git clone --single-branch https://github.com/Tencent-Hunyuan/MovieRoll.git && cd MovieRoll
 conda create -n movieroll python=3.12 -y && conda activate movieroll
 pip install -r requirements.txt
 pip install flash-attn --no-build-isolation        # FlashAttention-2，必装
@@ -251,6 +251,12 @@ HunyuanVideo-1.5 480p T2V
 ```
 
 完整的训练数据准备、各阶段配置和启动命令见 [训练文档](./docs/TRAINING_CN.md)。
+
+<a id="contributing"></a>
+
+## 🤝 参与贡献
+
+欢迎社区贡献！提交 Pull Request 前，请查阅 [贡献指南](./docs/CONTRIBUTING_CN.md) 了解 PR 格式规范、测试验证标准与协议说明，并按 [PR 模板](./docs/PULL_REQUEST_TEMPLATE.md) 填写提交信息。
 
 ## 🙏 致谢
 
