@@ -73,10 +73,12 @@ Every PR must fill out the [Pull Request Template](./PULL_REQUEST_TEMPLATE.md), 
 
 ### Tier 1 — Required for All Code PRs (Contributor)
 
-- **Logic / CLI / Utility changes:** Add or update CPU-only unit tests (e.g., `pytest`) that run without GPU or checkpoints, and paste the exact command and test summary in the PR description.
+- **Logic / CLI / Utility changes:** Verify with CPU-only tests (no GPU or checkpoints needed), and report the test environment, exact verification command/steps, and results in the PR description.
 - **Numeric or Core changes (attention, KV-cache, window denoising, loss/distillation):**
-  - Provide a **self-contained unit test on a small, randomly-initialized config** verifying numerical parity against the reference path (e.g., reporting max absolute / relative error via `torch.testing.assert_close`) or exact structural/indexing invariants.
+  - Run a **self-contained test on a small, randomly-initialized config** verifying numerical parity against the reference path (e.g., reporting max absolute / relative error via `torch.testing.assert_close`) or exact structural/indexing invariants.
   - Ensure **zero regression on the default path**: existing default training and inference behavior must remain unchanged unless explicitly intended and documented.
+
+> **Note on test files:** To keep the `main` branch lean and avoid file bloat, we do not merge standalone `tests/` files into `main`. You may either include a short verification command/script in the PR description, or temporarily attach a test file in the PR so maintainers can run it easily during review — any temporary test files will be removed before merging into `main`.
 
 ### Tier 2 — End-to-End / Real-Weight Validation (Conditional / Maintainer-Assisted)
 

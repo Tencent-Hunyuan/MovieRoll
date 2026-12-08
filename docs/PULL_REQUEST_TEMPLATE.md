@@ -33,6 +33,7 @@ Provide concrete, reproducible evidence that your change works.
   If you do not have access to full weights or sufficient GPU resources, note it here so maintainers can run the final end-to-end check.
 - Performance/memory changes: GPU model, config, and before/after latency & peak VRAM.
 - UI/demo changes (e.g., Gradio, streaming): screenshots or short clip.
+- Note: temporary test files attached for review will not be merged into main; a brief reproducible command/steps in this section is also sufficient.
 -->
 
 - **Hardware / Env:** <!-- e.g., CPU-only / RTX 4090 / H100, PyTorch X.Y, CUDA X.Y -->
@@ -55,7 +56,7 @@ Include any additional design trade-offs, follow-up items, or edge cases only if
 
 - [ ] **Title & Scope:** PR title follows `[Type] <scope>: <summary>` and the diff stays focused on a single concern.
 - [ ] **No Default Regression:** Existing default training and inference behavior is unchanged unless explicitly intended and documented.
-- [ ] **Tests & Validation:** Relevant tests are added/updated and verification results are reported above.
+- [ ] **Tests & Validation:** Verification steps, test environment, and results are reported above (any temporary test files will be removed before merging into main).
 - [ ] **Docs & Examples:** Updated `README.md` / `README_CN.md` / `docs/` if CLI arguments, requirements, or user-facing behavior changed.
 - [ ] **License:** I agree that my contribution is licensed under the repository's existing `LICENSE`.
 - [ ] **AI Assistance:** Check this box if AI tools were used to author or substantially edit this PR (and confirm all generated code has been human-reviewed and verified).
