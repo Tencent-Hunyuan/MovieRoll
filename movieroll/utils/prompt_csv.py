@@ -20,14 +20,13 @@ One row is one sample: `index`, an integer `seed`, and either a `prompt` column 
 `event_2`, ... (taken in numeric order, each framed by `global_content_prompt` / `global_quality_prompt` when
 both exist; the video is split evenly across the events). An optional `input_image` column names an image
 relative to the CSV's directory; an empty cell means text-to-video.
-
-The SFT config validator reads the same format with code of its own (`_check_sample_prompt_csv`), because it
-must report a malformed row by file and line number before any weight loads.
 """
 
 import csv
 import os
 from dataclasses import dataclass
+
+_UNSAFE_INDEX = ("", ".", "..")
 
 
 @dataclass(frozen=True)
@@ -44,8 +43,69 @@ class PromptCsv:
     has_input_image: bool
 
 
+def _reject(path, line, message):
+    raise ValueError(f"{path}:{line}: {message}")
+
+
+def _check_header(pmt_path, names, event_cols):
+    """Check the header names one sample's columns; return the columns every row must carry."""
+    line = 1
+    missing = [name for name in ("index", "seed") if name not in names]
+    if missing:
+        _reject(pmt_path, line, f"the header lacks the column(s) {missing}; it has {names}")
+    if event_cols and "prompt" in names:
+        _reject(
+            pmt_path, line,
+            f"the header has both `prompt` and {event_cols}: keep one, or it is unclear which text a sample uses",
+        )
+    if not event_cols and "prompt" not in names:
+        _reject(pmt_path, line, f"the header lacks a `prompt` or `event_<N>` column; it has {names}")
+    return ["index", "seed"] + (event_cols if event_cols else ["prompt"])
+
+
+def _check_index(pmt_path, line, index):
+    """Check `index` is one safe path component: it becomes the output file name verbatim."""
+    if index in _UNSAFE_INDEX:
+        _reject(pmt_path, line, f"the `index` cell {index!r} is not a file name")
+    if index != index.strip():
+        _reject(pmt_path, line, f"the `index` cell {index!r} has leading or trailing whitespace")
+    if os.path.basename(index) != index or "/" in index or "\\" in index or os.path.isabs(index):
+        _reject(
+            pmt_path, line,
+            f"the `index` cell {index!r} is a path, not a file name; it would be written outside --output-dir",
+        )
+
+
+def _check_row(pmt_path, line, row, read_cols, event_cols):
+    """Check one row carries every column it is read for; return its `index` and parsed seed."""
+    if None in row:
+        _reject(pmt_path, line, f"the row has more cells than the header has columns: {row[None]}")
+
+    short = [name for name in read_cols if row.get(name) is None]
+    if short:
+        _reject(pmt_path, line, f"the row ends before the column(s) {short}")
+
+    index = row["index"]
+    _check_index(pmt_path, line, index)
+
+    try:
+        seed = int(row["seed"])
+    except ValueError:
+        _reject(pmt_path, line, f"the `seed` cell {row['seed']!r} is not an integer")
+
+    for name in event_cols if event_cols else ["prompt"]:
+        if not row[name].strip():
+            _reject(pmt_path, line, f"the `{name}` cell is empty")
+
+    return index, seed
+
+
 def read_prompt_csv(pmt_path):
-    """Parse one prompt CSV, rows in file order."""
+    """Parse one prompt CSV, rows in file order.
+
+    A malformed header or row raises `ValueError` naming the file and the line, so a batch run fails here,
+    before the weights load, rather than on the one dp rank that happens to own the row.
+    """
     parent_dir = os.path.basename(os.path.dirname(pmt_path))
     file_name = os.path.splitext(os.path.basename(pmt_path))[0]
     with open(pmt_path, encoding="utf-8-sig") as fh:
@@ -59,15 +119,25 @@ def read_prompt_csv(pmt_path):
         _has_events = len(_event_cols) >= 1
         # Optional image-to-video column; an empty cell means the row has no input image
         _has_input_image = 'input_image' in fnames
+        _read_cols = _check_header(pmt_path, fnames, _event_cols)
         _prompts = []
         _seeds = []
         _indexs = []
         _csv_name = []
         _event_prompts = []
         _input_images = []
+        _first_line_of_index = {}
         for line in reader:
-            _indexs.append(line['index'])
-            _seeds.append(int(line['seed']))
+            _index, _seed = _check_row(pmt_path, reader.line_num, line, _read_cols, _event_cols)
+            if _index in _first_line_of_index:
+                _reject(
+                    pmt_path, reader.line_num,
+                    f"the `index` cell {_index!r} already appears on line {_first_line_of_index[_index]}; "
+                    "the second sample would overwrite the first",
+                )
+            _first_line_of_index[_index] = reader.line_num
+            _indexs.append(_index)
+            _seeds.append(_seed)
             _image = (line['input_image'] or '').strip() if _has_input_image else ''
             _input_images.append(os.path.join(os.path.dirname(pmt_path), _image) if _image else None)
             _csv_name.append((parent_dir, file_name))
