@@ -510,7 +510,7 @@ class MovieRollStreamingPipeline(DiffusionPipeline):
         selected = [output_latents[i] for i in selected_indices]
         recompute_chunk_sizes = [lat.shape[2] for lat in selected]
 
-        new_latents = torch.cat(selected, dim=2)
+        new_latents = torch.cat(selected, dim=2).to(self._exec_device)
 
         # as in a regular encode, context-noise whatever goes into the KV cache
         new_latents = self._add_context_noise(new_latents, context_noise_fn, use_sp)

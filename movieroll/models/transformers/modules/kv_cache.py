@@ -36,8 +36,9 @@ class KVCacheManager:
     CFG branches; a cached batch size other than 1 falls back to `repeat`, which copies.
     """
 
-    def __init__(self, streaming_config: StreamingConfig):
+    def __init__(self, streaming_config: StreamingConfig, offload_to_cpu: bool = False):
         self.kv_cache_save_dtype = streaming_config.kv_cache_save_dtype
+        self.offload_to_cpu = offload_to_cpu
         self._merged_cache = {}
         self.kv_cache_frame_indices = {}
         self.first_layer_name = None
@@ -72,6 +73,19 @@ class KVCacheManager:
         if self.verbose and safe_get_rank() == 0:
             print(f"KVCacheManager cleared, is_init: {self.is_init}, kv_cache_frame_indices: {self.kv_cache_frame_indices}")
 
+    def _store(self, new, previous=None):
+        new = new.contiguous().to(dtype=self.kv_cache_save_dtype)
+        if not self.offload_to_cpu:
+            return new if previous is None else torch.cat([previous, new], dim=1)
+
+        prefix = 0 if previous is None else previous.shape[1]
+        shape = (new.shape[0], prefix + new.shape[1], *new.shape[2:])
+        merged = torch.empty(shape, dtype=new.dtype, device='cpu', pin_memory=True)
+        if previous is not None:
+            merged[:, :prefix].copy_(previous)
+        merged[:, prefix:].copy_(new.detach())
+        return merged
+
     def _update(self, name, new_k, new_v, start_index, end_index):
         prev = self._merged_cache.get(name)
         if prev is not None:
@@ -79,12 +93,8 @@ class KVCacheManager:
             new_shape = (new_k.shape[0], new_k.shape[2], new_k.shape[3])
             if orig_shape != new_shape:
                 raise ValueError(f"KV cache dimension mismatch for {name}: orig_shape {orig_shape}, new_shape {new_shape}")
-            self._merged_cache[name] = (
-                torch.cat([prev[0], new_k], dim=1),
-                torch.cat([prev[1], new_v], dim=1),
-            )
-        else:
-            self._merged_cache[name] = (new_k, new_v)
+        prev_k, prev_v = prev or (None, None)
+        self._merged_cache[name] = (self._store(new_k, prev_k), self._store(new_v, prev_v))
 
         if name not in self.kv_cache_frame_indices:
             self.kv_cache_frame_indices[name] = []
@@ -105,11 +115,8 @@ class KVCacheManager:
         self.kv_cache_frame_indices[name] = indices[:num_sink_chunks]
         merged = self._merged_cache.get(name)
         if merged is not None:
-            k, v = merged
-            self._merged_cache[name] = (
-                k[:, :keep_tokens].clone(),
-                v[:, :keep_tokens].clone(),
-            )
+            sink = tuple(tensor[:, :keep_tokens] for tensor in merged)
+            self._merged_cache[name] = sink if self.offload_to_cpu else tuple(tensor.clone() for tensor in sink)
 
     def update_kv_cache(self, name, new_k, new_v, start_index, end_index):
         assert self.is_init, "KVCacheManager is not initialized, call init_kv_cache first"
@@ -118,8 +125,6 @@ class KVCacheManager:
         if new_k.shape != new_v.shape:
             raise ValueError(f"new_k shape {new_k.shape} must match new_v shape {new_v.shape}")
 
-        new_k, new_v = new_k.contiguous(), new_v.contiguous()
-        new_k, new_v = new_k.to(dtype=self.kv_cache_save_dtype), new_v.to(dtype=self.kv_cache_save_dtype)
         self._update(name, new_k, new_v, start_index, end_index)
 
         if self.verbose and name == self.first_layer_name and safe_get_rank() == 0:
@@ -132,7 +137,10 @@ class KVCacheManager:
 
     def get_kv_cache(self, name, current_batch_size: int = 1):
         """Merged KV cache of a layer: the internal tensors, broadcast to `current_batch_size` if needed."""
-        merged = self._merged_cache.get(name)
+        return self.broadcast_kv_cache(self._merged_cache.get(name), current_batch_size)
+
+    @staticmethod
+    def broadcast_kv_cache(merged, current_batch_size):
         if merged is None:
             return None
 
@@ -191,8 +199,5 @@ class KVCacheManager:
         assert self.is_init, "KVCacheManager is not initialized, call init_kv_cache first"
         if new_k.shape != new_v.shape:
             raise ValueError(f"new_k shape {new_k.shape} must match new_v shape {new_v.shape}")
-        new_k, new_v = new_k.contiguous(), new_v.contiguous()
-        new_k = new_k.to(dtype=self.kv_cache_save_dtype)
-        new_v = new_v.to(dtype=self.kv_cache_save_dtype)
-        self._merged_cache[name] = (new_k, new_v)
+        self._merged_cache[name] = (self._store(new_k), self._store(new_v))
         self.kv_cache_frame_indices[name] = list(new_frame_indices)

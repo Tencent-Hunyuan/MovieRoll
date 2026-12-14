@@ -586,6 +586,7 @@ class MovieRollDiffusionTransformer(ModelMixin, ConfigMixin):
                   f"recent_chunks={self.recent_chunks}")
         self.rope_resampler = RoPEResampler(streaming_config=self.streaming_config)
         self.kv_cache_manager = KVCacheManager(streaming_config=self.streaming_config)
+        self._kv_prefetch_stream = None
 
         self.byt5_in = ByT5Mapper(
             in_dim=1472,
@@ -649,6 +650,37 @@ class MovieRollDiffusionTransformer(ModelMixin, ConfigMixin):
         # 1: byt5 feature
         self.cond_type_embedding = nn.Embedding(3, self.hidden_size)
         self.cond_type_embedding.weight.data.fill_(0)
+
+    def _prefetch_kv(self, batch_size, device):
+        """Alternate two staging buffers, reusing each only after its block finishes."""
+        if self._kv_prefetch_stream is None or self._kv_prefetch_stream.device != device:
+            self._kv_prefetch_stream = torch.cuda.Stream(device=device)
+        prefetch_stream = self._kv_prefetch_stream
+        current = torch.cuda.current_stream(device)
+
+        def fetch(index, buffers):
+            cache = self.kv_cache_manager.get_kv_cache(f"double_block_{index+1}", 1)
+            if cache is None:
+                return None
+            with torch.cuda.stream(prefetch_stream):
+                if buffers is None:
+                    buffers = tuple(torch.empty_like(source, device=device) for source in cache)
+                else:
+                    prefetch_stream.wait_stream(current)
+                for target, source in zip(buffers, cache):
+                    target.resize_as_(source).copy_(source, non_blocking=True)
+                    target.record_stream(current)
+            return buffers
+
+        previous = None
+        pending = fetch(0, None)
+        for index in range(len(self.double_blocks)):
+            if pending is not None:
+                current.wait_stream(prefetch_stream)
+            ready = pending
+            pending = fetch(index + 1, previous) if index + 1 < len(self.double_blocks) else None
+            yield KVCacheManager.broadcast_kv_cache(ready, batch_size)
+            previous = ready
 
     def check_img_sp_compatibility(self, img, sp_size):
         if img.shape[1] % sp_size != 0:
@@ -939,6 +971,9 @@ class MovieRollDiffusionTransformer(ModelMixin, ConfigMixin):
         sink_recent_inference_attn_mode = 'chunk_inference_attention'
 
         # --------------------- Pass through DiT blocks ------------------------
+        prefetch = None
+        if not training and self.kv_cache_manager.offload_to_cpu and img.is_cuda:
+            prefetch = self._prefetch_kv(bs, img.device)
         for index, block in enumerate(self.double_blocks):
             name = f"double_block_{index+1}"
             is_sink_recent_block = index in self.sink_recent_block_indices
@@ -979,7 +1014,7 @@ class MovieRollDiffusionTransformer(ModelMixin, ConfigMixin):
                 attn_mode = full_history_training_attn_mode if training else full_history_inference_attn_mode
 
             # None while the layer's cache holds no data; forward_training ignores the argument either way
-            kv_cache = self.kv_cache_manager.get_kv_cache(name, current_batch_size=bs)
+            kv_cache = next(prefetch) if prefetch is not None else self.kv_cache_manager.get_kv_cache(name, bs)
 
             double_block_output = block(
                 img=img, txt=txt, vec=vec, vec_txt=vec_txt,
@@ -996,14 +1031,17 @@ class MovieRollDiffusionTransformer(ModelMixin, ConfigMixin):
                 img_padding_info_dict=img_padding_info_dict,
             )
 
+            del kv_cache
             if return_kv:
                 img, txt, kv_cache = double_block_output
                 self.kv_cache_manager.update_kv_cache(
                     name, kv_cache[0], kv_cache[1],
                     start_index=current_frame_index, end_index=current_frame_index+noisy_latents_num_frames
                 )
+                del kv_cache, double_block_output
             else:
                 img, txt = double_block_output
+        del prefetch
 
         # return_kv only refreshes the KV cache, so the unpatchify below is not needed
         if return_kv:

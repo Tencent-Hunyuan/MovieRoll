@@ -60,6 +60,8 @@ def is_flash_attn_no_pad_available(device=None):
         if not torch.cuda.is_available():
             return False
         device = torch.device("cuda", torch.cuda.current_device())
+    elif isinstance(device, (int, str)):
+        device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
     return device.type == "cuda" and _can_run_fa2_wrappers(device)
 
 

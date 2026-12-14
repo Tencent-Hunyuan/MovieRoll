@@ -886,6 +886,7 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
                 num_windows=len(context.selected_round_indices)
             )
 
+        offload_history = mode is RollingMode.SAMPLING and self.enable_offloading
         # Release the queue and KV tensors before the offload context releases the CUDA cache.
         with (
             auto_offload_model(self.transformer, device, enabled=self.enable_offloading),
@@ -910,7 +911,6 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
                         f"chunk_sizes[0]={chunk_sizes[0]}"
                     )
                 anchor = cond_latents.detach().to(device=device, dtype=target_dtype)
-                state.finalized_chunks.append(anchor)
                 with torch.no_grad():
                     # The anchor shares the context-noise helper with the later history and is encoded at timestep 0.
                     state.kv_frame_position = self._encode_clean_chunk_kv_with_context_noise(
@@ -921,6 +921,7 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
                         context_noise_fn=context_noise_fn,
                         use_sp=use_sp,
                     )
+                state.finalized_chunks.append(anchor.cpu() if offload_history else anchor)
                 state.output_frame_count += anchor.shape[2]
                 state.cached_output_chunk_indices.append(0)
                 self._assert_cached_output_identity(state)
@@ -953,7 +954,7 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
                 if not is_prefill:
                     is_global_last = state.num_decoded_chunks == num_chunks - 1
                     clean_chunk = self.rolling_queue.pop_clean_chunk()
-                    state.finalized_chunks.append(clean_chunk)
+                    state.finalized_chunks.append(clean_chunk.detach().cpu() if offload_history else clean_chunk)
                     if mode is RollingMode.I2V_ANCHOR_GENERATION:
                         anchor = clean_chunk[:, :, :1].detach().clone()
                         return anchor
@@ -1001,7 +1002,7 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
                         if do_recompute:
                             state.kv_frame_position = self._kv_recompute(
                                 output_latents=[c.detach() for c in state.finalized_chunks],
-                                            target_dtype=target_dtype,
+                                target_dtype=target_dtype,
                                 autocast_enabled=autocast_enabled,
                                 context_noise_fn=context_noise_fn,
                                 use_sp=use_sp,

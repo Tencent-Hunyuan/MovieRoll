@@ -34,6 +34,7 @@ import argparse
 import gc
 import os
 import random
+from contextlib import ExitStack
 
 import torch
 import torch.distributed as dist
@@ -100,7 +101,9 @@ check_min_version("0.31.0")
 
 # One VAE group per sp group for 8 GPUs at the default --sp-size 2.
 VAE_PARALLEL_RANKS_EXAMPLE = "0,1;2,3;4,5;6,7"
+OFFLOAD_AUTO_VRAM_GIB = 48
 GROUP_OFFLOAD_AUTO_VRAM_GIB = 36
+KV_CACHE_OFFLOAD_AUTO_VRAM_GIB = 28
 
 
 def str_to_bool(value):
@@ -233,11 +236,13 @@ def parse_args(argv=None):
                              "without FSDP.")
     parser.add_argument('--offload', choices=('auto', 'true', 'false'), default='auto',
                         help="Stage the text encoders, transformer and VAE on CPU between uses. "
-                             "Auto enables this below 48 GiB of VRAM without FSDP.")
+                             f"Auto enables this below {OFFLOAD_AUTO_VRAM_GIB} GiB of VRAM without FSDP.")
     parser.add_argument('--group-offload', choices=('auto', 'true', 'false'), default='auto',
-                        help=f"Stream transformer blocks from CPU. Auto enables this below "
-                             f"{GROUP_OFFLOAD_AUTO_VRAM_GIB} GiB of VRAM "
-                             "without FSDP. Enabling it also enables --offload.")
+                        help="Stream transformer blocks from CPU. Requires --offload auto or true. "
+                             f"Auto enables this below {GROUP_OFFLOAD_AUTO_VRAM_GIB} GiB of VRAM without FSDP.")
+    parser.add_argument('--kv-cache-offload', choices=('auto', 'true', 'false'), default='auto',
+                        help="Keep KV history in pinned CPU memory and prefetch it by layer. "
+                             f"Auto enables this below {KV_CACHE_OFFLOAD_AUTO_VRAM_GIB} GiB of VRAM.")
     parser.add_argument('--vae-parallel-mode', type=str, default='none', choices=list(VAE_PARALLEL_MODES),
                         help="PS-VAE: row-shard the streaming VAE decode across a group of ranks.")
     parser.add_argument('--vae-parallel-ranks', type=str, default=None,
@@ -506,6 +511,28 @@ def _streaming_decode_and_save(args, vae, device, latents, save_path):
     if not isinstance(device, torch.device):
         device = torch.device("cuda", int(device))
     vae_dtype = PRECISION_TO_TYPE[str(args.vae_precision)]
+    max_chunk_size = int(args.vae_stream_decode_max_chunk_size or 0)
+    if args.output_type == 'video' and latents.shape[2] > 1:
+        writer = None
+        try:
+            with StreamingChunkDecoder(
+                vae, vae_dtype=vae_dtype, device=device, max_chunk_size=max_chunk_size,
+            ) as decoder:
+                for pixel_chunk in decoder.iter_decode(latents.cpu()):
+                    if save_path is None:
+                        continue
+                    if writer is None:
+                        height, width = pixel_chunk.shape[-2:]
+                        writer = FragmentedMp4Writer(save_path, (width, height), fps=args.video_fps)
+                    writer.write_chunk(pixel_chunk)
+            if writer is not None:
+                writer.close()
+        except BaseException:
+            if writer is not None:
+                writer.abort()
+            raise
+        return
+
     latents = latents.to(device, dtype=vae_dtype)
     scaling_factor = getattr(vae.config, "scaling_factor", None)
     if scaling_factor is None or float(scaling_factor) == 0.0:
@@ -517,7 +544,6 @@ def _streaming_decode_and_save(args, vae, device, latents, save_path):
     if not callable(getattr(vae, "clear_cache", None)):
         raise TypeError("streaming decode requires the streaming VAE")
 
-    max_chunk_size = int(args.vae_stream_decode_max_chunk_size)
     latent_chunks = (
         (latents,)
         if max_chunk_size <= 0
@@ -536,6 +562,8 @@ class _StreamPlayback:
 
     def __init__(self, args, vae, device, width, height, save_path):
         self.path = save_path
+        self._cleanup = ExitStack()
+        self._offload = args.enable_offloading
         self._decoder = StreamingChunkDecoder(
             vae,
             vae_dtype=PRECISION_TO_TYPE[str(args.vae_precision)],
@@ -550,18 +578,25 @@ class _StreamPlayback:
         return self._writer.frames_written
 
     def on_chunk(self, chunk_index, latent_chunk):
+        if self._offload:
+            self._cleanup.enter_context(auto_offload_model(self._decoder.vae, self._decoder.device))
+            self._offload = False
         for pixel_chunk in self._decoder.iter_decode(latent_chunk):
             self._writer.write_chunk(pixel_chunk)
+
+    def _release_decoder(self):
+        with self._cleanup:
+            self._decoder.close()
 
     def close(self):
         try:
             self._writer.close()
         finally:
-            self._decoder.close()
+            self._release_decoder()
 
     def abort(self):
         try:
-            self._decoder.close()
+            self._release_decoder()
         finally:
             self._writer.abort()
 
@@ -1014,6 +1049,7 @@ def print_sample_configuration(args, logger, model, world_size, local_rank, rank
     logger.info(f"FSDP sharding strategy                           : {args.fsdp_sharding_strategy}")
     logger.info(f"CPU offload                                      : {args.enable_offloading}")
     logger.info(f"Transformer group offload                        : {args.enable_group_offloading}")
+    logger.info(f"KV cache CPU offload                             : {args.enable_kv_cache_offload}")
     # ===============================================================================
     # Inference & Validation Configuration
     # ===============================================================================
@@ -1094,6 +1130,8 @@ def _resolve_master_weight_type(requested, use_fsdp):
 
 def _resolve_offloading(offload, group_offload, *, use_fsdp, device=None):
     """Return the resolved model and group offload flags."""
+    if offload == "false" and group_offload == "true":
+        raise ValueError("--group-offload true conflicts with --offload false")
     if use_fsdp:
         if "true" in (offload, group_offload):
             raise ValueError("--offload true and --group-offload true require disabling FSDP, "
@@ -1102,9 +1140,11 @@ def _resolve_offloading(offload, group_offload, *, use_fsdp, device=None):
 
     vram = get_gpu_memory(device) if "auto" in (offload, group_offload) else 0
     enable_group_offloading = group_offload == "true" or (
-        group_offload == "auto" and vram < GROUP_OFFLOAD_AUTO_VRAM_GIB * (1 << 30)
+        group_offload == "auto" and offload != "false" and vram < GROUP_OFFLOAD_AUTO_VRAM_GIB * (1 << 30)
     )
-    enable_offloading = enable_group_offloading or offload == "true" or (offload == "auto" and vram < 48 * (1 << 30))
+    enable_offloading = enable_group_offloading or offload == "true" or (
+        offload == "auto" and vram < OFFLOAD_AUTO_VRAM_GIB * (1 << 30)
+    )
     return enable_offloading, enable_group_offloading
 
 
@@ -1175,6 +1215,9 @@ def main(args):
     args.enable_offloading, args.enable_group_offloading = _resolve_offloading(
         args.offload, args.group_offload, use_fsdp=use_fsdp, device=device,
     )
+    args.enable_kv_cache_offload = args.kv_cache_offload == 'true' or (
+        args.kv_cache_offload == 'auto' and get_gpu_memory(device) < KV_CACHE_OFFLOAD_AUTO_VRAM_GIB * (1 << 30)
+    )
     args.resolved_attention_backend = set_attention_backend(args.attention_backend)
     init_nccl_process_group()
     # a device mesh over one rank has no dimension to name; nothing below needs it for a single process
@@ -1240,6 +1283,7 @@ def main(args):
         logger,
     )
 
+    model.kv_cache_manager.offload_to_cpu = args.enable_kv_cache_offload
     model.eval()
     # One seed per SP group (rank // sp_size is the group index). No timestep is drawn at inference -- the
     # scheduler's fixed step list is used -- and each sample's noise comes from its own per-sample seed.
