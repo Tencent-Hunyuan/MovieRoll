@@ -31,9 +31,11 @@ from typing import Callable, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
+from accelerate.utils import send_to_device
 from diffusers.utils.torch_utils import randn_tensor
 from tqdm import tqdm
 
+from movieroll.commons.offload import auto_offload_model
 from movieroll.commons.streaming_config import RollingStageType
 from movieroll.models.transformers.modules.context_noise import apply_context_noise
 from movieroll.models.transformers.modules.chunking import check_and_get_chunk_sizes
@@ -302,7 +304,7 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
         if middle:
             high = min(int(getattr(self, "_recompute_mid_max", 5)), len(middle))
             low = min(int(getattr(self, "_recompute_mid_min", 1)), high)
-            device = self.transformer.device
+            device = self._exec_device
             count = low + self.draw_synced_int(
                 high - low + 1, device=device
             )
@@ -459,14 +461,13 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
             raise ValueError(
                 f"{mode.value} must not receive a teacher unconditional condition"
             )
-        with self.rollout_lifecycle():
-            return self._execute_rollout(
-                mode=mode,
-                dmd_backward_handler=dmd_backward_handler,
-                teacher_unconditional_condition=teacher_unconditional_condition,
-                cond_latents=cond_latents,
-                **kwargs,
-            )
+        return self._execute_rollout(
+            mode=mode,
+            dmd_backward_handler=dmd_backward_handler,
+            teacher_unconditional_condition=teacher_unconditional_condition,
+            cond_latents=cond_latents,
+            **kwargs,
+        )
 
     def execute_i2v_self_anchored(
         self,
@@ -488,7 +489,7 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
         anchor_kwargs["multitask_type"] = "t2v"
         anchor_kwargs["event_prompts"] = None
         anchor_kwargs["event_timestamps"] = None
-        with self.rollout_lifecycle(), torch.no_grad():
+        with torch.no_grad():
             anchor = self._execute_rollout(
                 mode=RollingMode.I2V_ANCHOR_GENERATION,
                 dmd_backward_handler=None,
@@ -516,12 +517,11 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
         """
 
         self._use_cfg = False
-        condition = self._encode_single_event_prompt(
-            prompt,
-            device=self.transformer.device,
+        return self._encode_event_prompts(
+            [prompt],
+            device=self._exec_device,
             negative_prompt=None,
-        )
-        return condition
+        )[0]
 
     def _prepare_rollout_context(
         self,
@@ -601,6 +601,7 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
         # Multi-event (multi-shot): with at least two prompts the prompt switches per round; None or a
         # single element means one prompt for the whole rollout.
         event_prompts: Optional[List[str]] = None,
+        precomputed_event_conds: Optional[List[tuple]] = None,
         event_timestamps: Optional[List[List[float]]] = None,
         generator: Optional[torch.Generator] = None,
         multitask_type: Optional[str] = None,
@@ -673,7 +674,7 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
             raise ValueError("t2v rollout must not receive cond_latents")
 
         target_dtype = self.target_dtype
-        device = self.transformer.device
+        device = self._exec_device
         autocast_enabled = target_dtype != torch.float32
 
         if self.streaming_config is None:
@@ -724,13 +725,9 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
         rank = dist.get_rank() if dist.is_initialized() else 0
         use_multi_event = event_prompts is not None and len(event_prompts) >= 2
 
-        def _encode_one(p):
-            return self.encode_text_condition(p)
-
-        all_event_conds = [
-            _encode_one(event_prompt)
-            for event_prompt in (event_prompts or [prompt])
-        ]
+        all_event_conds = precomputed_event_conds
+        if all_event_conds is None:
+            all_event_conds = self._encode_event_prompts(event_prompts or [prompt], device=device, negative_prompt=None)
         prompt_embeds = all_event_conds[0][0]
 
         # ---- 3. chunk_sizes / timesteps / scheduler_wrapper / rolling_queue ----
@@ -889,253 +886,264 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
                 num_windows=len(context.selected_round_indices)
             )
 
-        # ---- i2v anchor: the input image's latent at inference, a self-generated frame in training ----
-        # It arrives as cond_latents (in training, from a short t2v-layout rollout the caller runs first),
-        # is pre-encoded into the KV with the i2v layout (chunk_sizes[0] == 1), appended to finalized_chunks
-        # and dropped from chunk_sizes. The handover cannot happen mid-loop: the queue's noisy chunks carry a
-        # noise ladder grown from round 0, so a clear() would desynchronise the queue length from the step
-        # indices get_step_index returns, which expand_step_index asserts on during DECODE.
-        if cond_latents is not None:
-            if chunk_mode != "i2v":
-                raise ValueError(
-                    "passing cond_latents requires the i2v chunk layout (first chunk = 1); "
-                    f"multitask_type={multitask_type!r} implies chunk_mode={chunk_mode!r}"
+        offload_history = mode is RollingMode.SAMPLING and self.enable_offloading
+        # Release the queue and KV tensors before the offload context releases the CUDA cache.
+        with (
+            auto_offload_model(self.transformer, device, enabled=self.enable_offloading),
+            self.rollout_lifecycle(),
+        ):
+            # ---- i2v anchor: the input image's latent at inference, a self-generated frame in training ----
+            # It arrives as cond_latents (in training, from a short t2v-layout rollout the caller runs first),
+            # is pre-encoded into the KV with the i2v layout (chunk_sizes[0] == 1), appended to finalized_chunks
+            # and dropped from chunk_sizes. The handover cannot happen mid-loop: the queue's noisy chunks carry a
+            # noise ladder grown from round 0, so a clear() would desynchronise the queue length from the step
+            # indices get_step_index returns, which expand_step_index asserts on during DECODE.
+            if cond_latents is not None:
+                if chunk_mode != "i2v":
+                    raise ValueError(
+                        "passing cond_latents requires the i2v chunk layout (first chunk = 1); "
+                        f"multitask_type={multitask_type!r} implies chunk_mode={chunk_mode!r}"
+                    )
+                if cond_latents.shape[2] != 1 or chunk_sizes[0] != 1:
+                    raise ValueError(
+                        "the i2v anchor must be exactly 1 latent frame, "
+                        f"got cond_latents={cond_latents.shape[2]}, "
+                        f"chunk_sizes[0]={chunk_sizes[0]}"
+                    )
+                anchor = cond_latents.detach().to(device=device, dtype=target_dtype)
+                with torch.no_grad():
+                    # The anchor shares the context-noise helper with the later history and is encoded at timestep 0.
+                    state.kv_frame_position = self._encode_clean_chunk_kv_with_context_noise(
+                        anchor,
+                        kv_frame_position=state.kv_frame_position,
+                        target_dtype=target_dtype,
+                        autocast_enabled=autocast_enabled,
+                        context_noise_fn=context_noise_fn,
+                        use_sp=use_sp,
+                    )
+                state.finalized_chunks.append(anchor.cpu() if offload_history else anchor)
+                state.output_frame_count += anchor.shape[2]
+                state.cached_output_chunk_indices.append(0)
+                self._assert_cached_output_identity(state)
+                if on_chunk is not None:
+                    on_chunk(0, anchor.detach())
+                # The anchor takes no further part in denoising, so drop it from chunk_sizes.
+                chunk_sizes = chunk_sizes[1:]
+                num_chunks = len(chunk_sizes)
+                # The loop indexes generated chunks, while finalized_chunks and event
+                # split metadata remain in full-output coordinates (including anchor).
+                chunk_to_event = chunk_to_event[1:]
+                if rank == 0:
+                    print(f"[i2v] anchor pre-encoded into the KV cache (1 latent frame); {num_chunks} chunks "
+                          f"left to generate, total_rounds={total_rounds}")
+
+                context = dataclasses.replace(
+                    context,
+                    chunk_sizes=tuple(chunk_sizes),
+                    event_index_by_chunk=tuple(chunk_to_event),
                 )
-            if cond_latents.shape[2] != 1 or chunk_sizes[0] != 1:
-                raise ValueError(
-                    "the i2v anchor must be exactly 1 latent frame, "
-                    f"got cond_latents={cond_latents.shape[2]}, "
-                    f"chunk_sizes[0]={chunk_sizes[0]}"
-                )
-            anchor = cond_latents.detach().to(device=device, dtype=target_dtype)
-            state.finalized_chunks.append(anchor)
-            with torch.no_grad():
-                # The anchor shares the context-noise helper with the later history and is encoded at timestep 0.
-                state.kv_frame_position = self._encode_clean_chunk_kv_with_context_noise(
-                    anchor,
-                    kv_frame_position=state.kv_frame_position,
-                    target_dtype=target_dtype,
-                    autocast_enabled=autocast_enabled,
-                    context_noise_fn=context_noise_fn,
-                    use_sp=use_sp,
-                )
-            state.output_frame_count += anchor.shape[2]
-            state.cached_output_chunk_indices.append(0)
-            self._assert_cached_output_identity(state)
-            if on_chunk is not None:
-                on_chunk(0, anchor.detach())
-            # The anchor takes no further part in denoising, so drop it from chunk_sizes.
-            chunk_sizes = chunk_sizes[1:]
-            num_chunks = len(chunk_sizes)
-            # The loop indexes generated chunks, while finalized_chunks and event
-            # split metadata remain in full-output coordinates (including anchor).
-            chunk_to_event = chunk_to_event[1:]
-            if rank == 0:
-                print(f"[i2v] anchor pre-encoded into the KV cache (1 latent frame); {num_chunks} chunks "
-                      f"left to generate, total_rounds={total_rounds}")
 
-            context = dataclasses.replace(
-                context,
-                chunk_sizes=tuple(chunk_sizes),
-                event_index_by_chunk=tuple(chunk_to_event),
-            )
+            outer_pbar = tqdm(total=num_chunks, desc="MovieRoll Rolling DMD", disable=rank != 0)
+            self._active_rollout_progress_bar = outer_pbar
 
-        outer_pbar = tqdm(total=num_chunks, desc="MovieRoll Rolling DMD", disable=rank != 0)
-        self._active_rollout_progress_bar = outer_pbar
+            active_event_idx = None
+            for round_idx in range(total_rounds):
+                is_prefill = round_idx < window_size
+                rolling_stage = RollingStageType.PREFILL if is_prefill else RollingStageType.DECODE
 
-        for round_idx in range(total_rounds):
-            is_prefill = round_idx < window_size
-            rolling_stage = RollingStageType.PREFILL if is_prefill else RollingStageType.DECODE
-
-            # DECODE: first pop the head clean chunk as output, then push a new noisy chunk
-            if not is_prefill:
-                is_global_last = state.num_decoded_chunks == num_chunks - 1
-                clean_chunk = self.rolling_queue.pop_clean_chunk()
-                state.finalized_chunks.append(clean_chunk)
-                if mode is RollingMode.I2V_ANCHOR_GENERATION:
-                    anchor = clean_chunk[:, :, :1].detach().clone()
-                    return anchor
-                if is_global_last:
-                    # No later noisy window can consume this chunk. Match the shared
-                    # inference pipeline and avoid one unnecessary full-model KV encode.
+                # DECODE: first pop the head clean chunk as output, then push a new noisy chunk
+                if not is_prefill:
+                    is_global_last = state.num_decoded_chunks == num_chunks - 1
+                    clean_chunk = self.rolling_queue.pop_clean_chunk()
+                    state.finalized_chunks.append(clean_chunk.detach().cpu() if offload_history else clean_chunk)
+                    if mode is RollingMode.I2V_ANCHOR_GENERATION:
+                        anchor = clean_chunk[:, :, :1].detach().clone()
+                        return anchor
+                    if is_global_last:
+                        # No later noisy window can consume this chunk. Match the shared
+                        # inference pipeline and avoid one unnecessary full-model KV encode.
+                        state.output_frame_count += clean_chunk.shape[2]
+                        state.num_decoded_chunks += 1
+                        outer_pbar.update(1)
+                        if on_chunk is not None:
+                            on_chunk(len(state.finalized_chunks) - 1, clean_chunk.detach())
+                        break
+                    # kv_recompute fires in two cases, as in the base __call__: the cached-chunk count crosses
+                    # the threshold, or an event switch. Both plain encode and recompute run the context-noise
+                    # helper first and encode at timestep 0. An event switch forces the recompute through even
+                    # when nothing can be dropped, so the new prompt never attends an uncompressed history.
+                    event_switch = bool(output_event_split_indices) and (
+                        len(state.finalized_chunks) in output_event_split_indices
+                    )
+                    do_recompute = (
+                        getattr(self.streaming_config, "kv_recompute_enabled", False)
+                        and hasattr(self.transformer, "kv_cache_manager")
+                        and (
+                            event_switch
+                            or self.transformer.kv_cache_manager.should_recompute(
+                                self.streaming_config.kv_recompute_threshold)
+                        )
+                    )
+                    if do_recompute:
+                        # Sampling keeps the base pipeline's deterministic inference rule; the training rollouts draw
+                        # their middle chunks at random.
+                        if mode is RollingMode.SAMPLING:
+                            selected = self._select_recompute_chunks(
+                                state.finalized_chunks, list(output_event_split_indices)
+                            )
+                        else:
+                            selected = self._select_training_recompute_chunks(
+                                state.finalized_chunks, list(output_event_split_indices)
+                            )
+                        # When the threshold triggered it and there is nothing to gain, fall back to a plain encode
+                        # and save one forward.
+                        if len(selected) >= len(state.finalized_chunks) and not event_switch:
+                            do_recompute = False
+                    with torch.no_grad():
+                        if do_recompute:
+                            state.kv_frame_position = self._kv_recompute(
+                                output_latents=[c.detach() for c in state.finalized_chunks],
+                                target_dtype=target_dtype,
+                                autocast_enabled=autocast_enabled,
+                                context_noise_fn=context_noise_fn,
+                                use_sp=use_sp,
+                                trigger_reason="event_switch" if event_switch else "threshold",
+                                selected_indices=selected,
+                            )
+                            # The cache now holds exactly the `selected` chunks and their kv_cache_frame_indices
+                            # have been rebuilt compactly, so their identity is recorded wholesale.
+                            state.cached_output_chunk_indices[:] = sorted(selected)
+                        else:
+                            state.kv_frame_position = self._encode_clean_chunk_kv_with_context_noise(
+                                clean_chunk.detach(),
+                                kv_frame_position=state.kv_frame_position,
+                                target_dtype=target_dtype,
+                                autocast_enabled=autocast_enabled,
+                                context_noise_fn=context_noise_fn,
+                                use_sp=use_sp,
+                            )
+                            # what was just encoded into the cache is exactly the chunk that was just popped
+                            state.cached_output_chunk_indices.append(
+                                len(state.finalized_chunks) - 1
+                            )
+                        self._assert_cached_output_identity(state)
+                    # output_frame_count is independent of kv_recompute: generated_latents is always the ordered
+                    # concatenation of EVERY popped chunk, so it must be accumulated unconditionally.
                     state.output_frame_count += clean_chunk.shape[2]
                     state.num_decoded_chunks += 1
                     outer_pbar.update(1)
                     if on_chunk is not None:
                         on_chunk(len(state.finalized_chunks) - 1, clean_chunk.detach())
-                    break
-                # kv_recompute fires in two cases, as in the base __call__: the cached-chunk count crosses
-                # the threshold, or an event switch. Both plain encode and recompute run the context-noise
-                # helper first and encode at timestep 0. An event switch forces the recompute through even
-                # when nothing can be dropped, so the new prompt never attends an uncompressed history.
-                event_switch = bool(output_event_split_indices) and (
-                    len(state.finalized_chunks) in output_event_split_indices
+
+                # append a new noisy chunk
+                chunk_temporal_size = (
+                    context.chunk_sizes[round_idx]
+                    if round_idx < num_chunks
+                    else context.chunk_sizes[-1]
                 )
-                do_recompute = (
-                    getattr(self.streaming_config, "kv_recompute_enabled", False)
-                    and hasattr(self.transformer, "kv_cache_manager")
-                    and (
-                        event_switch
-                        or self.transformer.kv_cache_manager.should_recompute(
-                            self.streaming_config.kv_recompute_threshold)
-                    )
+                self.rolling_queue.add_new_noisy_chunk(_sample_noisy_chunk(chunk_temporal_size))
+
+                # Multi-event: pick the prompt of the event the currently cleanest chunk belongs to (same rule as
+                # the base pipeline).
+                cleanest_chunk_idx = min(state.num_decoded_chunks, num_chunks - 1)
+                cur_event_idx = context.event_index_by_chunk[cleanest_chunk_idx]
+                if cur_event_idx != active_event_idx:
+                    round_event_cond = context.event_conditions[cur_event_idx]
+                    if precomputed_event_conds is not None:
+                        round_event_cond = send_to_device(round_event_cond, device)
+                    active_event_idx = cur_event_idx
+
+                is_selected_round = round_idx in context.selected_round_indices
+                use_uniform_loss = (
+                    context.training_objective
+                    is RollingTrainingObjective.UNIFORM_TIMESTEP_DMD
                 )
-                if do_recompute:
-                    # Sampling keeps the base pipeline's deterministic inference rule; the training rollouts draw
-                    # their middle chunks at random.
-                    if mode is RollingMode.SAMPLING:
-                        selected = self._select_recompute_chunks(
-                            state.finalized_chunks, list(output_event_split_indices)
-                        )
-                    else:
-                        selected = self._select_training_recompute_chunks(
-                            state.finalized_chunks, list(output_event_split_indices)
-                        )
-                    # When the threshold triggered it and there is nothing to gain, fall back to a plain encode
-                    # and save one forward.
-                    if len(selected) >= len(state.finalized_chunks) and not event_switch:
-                        do_recompute = False
-                with torch.no_grad():
-                    if do_recompute:
-                        state.kv_frame_position = self._kv_recompute(
-                            output_latents=[c.detach() for c in state.finalized_chunks],
-                                        target_dtype=target_dtype,
-                            autocast_enabled=autocast_enabled,
-                            context_noise_fn=context_noise_fn,
-                            use_sp=use_sp,
-                            trigger_reason="event_switch" if event_switch else "threshold",
-                            selected_indices=selected,
-                        )
-                        # The cache now holds exactly the `selected` chunks and their kv_cache_frame_indices
-                        # have been rebuilt compactly, so their identity is recorded wholesale.
-                        state.cached_output_chunk_indices[:] = sorted(selected)
-                    else:
-                        state.kv_frame_position = self._encode_clean_chunk_kv_with_context_noise(
-                            clean_chunk.detach(),
+                should_grad = (
+                    mode is RollingMode.GENERATOR_DMD_TRAINING
+                    and is_selected_round
+                    and not use_uniform_loss
+                )
+
+                predicted_clean_window = self._run_window_round(
+                    round_idx=round_idx,
+                    rolling_stage=rolling_stage,
+                    steps_per_window=STEPS_PER_WINDOW,
+                    event_cond=round_event_cond,
+                    kv_frame_position=state.kv_frame_position,
+                    timesteps=context.timesteps,
+                    target_dtype=target_dtype,
+                    autocast_enabled=autocast_enabled,
+                    should_grad=should_grad,
+                    compute_predicted_clean_window=is_selected_round,
+                )
+
+                if is_selected_round and predicted_clean_window is not None:
+                    _n_win_chunks = self.rolling_queue.get_num_chunks_in_window()
+                    if use_uniform_loss:
+                        if predicted_clean_window.requires_grad:
+                            raise RuntimeError(
+                                "uniform loss source must be detached"
+                            )
+                        uniform_step_index = context.uniform_step_index
+                        if uniform_step_index is None:
+                            raise RuntimeError(
+                                "uniform loss is missing its scheduler step"
+                            )
+                        loss_prediction = self._run_uniform_timestep_regularizer(
+                            x0_source=predicted_clean_window,
+                            uniform_step_index=uniform_step_index,
+                            event_cond=round_event_cond,
                             kv_frame_position=state.kv_frame_position,
+                            timesteps=context.timesteps,
                             target_dtype=target_dtype,
                             autocast_enabled=autocast_enabled,
-                            context_noise_fn=context_noise_fn,
+                            should_grad=(
+                                mode is RollingMode.GENERATOR_DMD_TRAINING
+                            ),
                             use_sp=use_sp,
                         )
-                        # what was just encoded into the cache is exactly the chunk that was just popped
-                        state.cached_output_chunk_indices.append(
-                            len(state.finalized_chunks) - 1
-                        )
-                    self._assert_cached_output_identity(state)
-                # output_frame_count is independent of kv_recompute: generated_latents is always the ordered
-                # concatenation of EVERY popped chunk, so it must be accumulated unconditionally.
-                state.output_frame_count += clean_chunk.shape[2]
-                state.num_decoded_chunks += 1
-                outer_pbar.update(1)
-                if on_chunk is not None:
-                    on_chunk(len(state.finalized_chunks) - 1, clean_chunk.detach())
-
-            # append a new noisy chunk
-            chunk_temporal_size = (
-                context.chunk_sizes[round_idx]
-                if round_idx < num_chunks
-                else context.chunk_sizes[-1]
-            )
-            self.rolling_queue.add_new_noisy_chunk(_sample_noisy_chunk(chunk_temporal_size))
-
-            # Multi-event: pick the prompt of the event the currently cleanest chunk belongs to (same rule as
-            # the base pipeline).
-            cleanest_chunk_idx = min(state.num_decoded_chunks, num_chunks - 1)
-            cur_event_idx = context.event_index_by_chunk[cleanest_chunk_idx]
-            round_event_cond = context.event_conditions[cur_event_idx]
-
-            is_selected_round = round_idx in context.selected_round_indices
-            use_uniform_loss = (
-                context.training_objective
-                is RollingTrainingObjective.UNIFORM_TIMESTEP_DMD
-            )
-            should_grad = (
-                mode is RollingMode.GENERATOR_DMD_TRAINING
-                and is_selected_round
-                and not use_uniform_loss
-            )
-
-            predicted_clean_window = self._run_window_round(
-                round_idx=round_idx,
-                rolling_stage=rolling_stage,
-                steps_per_window=STEPS_PER_WINDOW,
-                event_cond=round_event_cond,
-                kv_frame_position=state.kv_frame_position,
-                timesteps=context.timesteps,
-                target_dtype=target_dtype,
-                autocast_enabled=autocast_enabled,
-                should_grad=should_grad,
-                compute_predicted_clean_window=is_selected_round,
-            )
-
-            if is_selected_round and predicted_clean_window is not None:
-                _n_win_chunks = self.rolling_queue.get_num_chunks_in_window()
-                if use_uniform_loss:
-                    if predicted_clean_window.requires_grad:
+                        step_idx_list = [uniform_step_index] * _n_win_chunks
+                    else:
+                        loss_prediction = predicted_clean_window
+                        step_idx_list = self.scheduler_wrapper.get_step_index(
+                            round_idx * STEPS_PER_WINDOW
+                        ).tolist()[:_n_win_chunks]
+                    if not step_idx_list:
                         raise RuntimeError(
-                            "uniform loss source must be detached"
+                            f"round {round_idx}: step_idx_list is empty after truncation "
+                            f"(num_chunks_in_window={_n_win_chunks}) -- the window holds no chunk yet produced a "
+                            "predicted_clean_window, so rolling_queue and the denoising range have gone out of sync."
                         )
-                    uniform_step_index = context.uniform_step_index
-                    if uniform_step_index is None:
-                        raise RuntimeError(
-                            "uniform loss is missing its scheduler step"
-                        )
-                    loss_prediction = self._run_uniform_timestep_regularizer(
-                        x0_source=predicted_clean_window,
-                        uniform_step_index=uniform_step_index,
-                        event_cond=round_event_cond,
-                        kv_frame_position=state.kv_frame_position,
+                    denoising_range = build_denoising_range(
+                        step_indices=step_idx_list,
                         timesteps=context.timesteps,
-                        target_dtype=target_dtype,
-                        autocast_enabled=autocast_enabled,
-                        should_grad=(
-                            mode is RollingMode.GENERATOR_DMD_TRAINING
-                        ),
-                        use_sp=use_sp,
                     )
-                    step_idx_list = [uniform_step_index] * _n_win_chunks
-                else:
-                    loss_prediction = predicted_clean_window
-                    step_idx_list = self.scheduler_wrapper.get_step_index(
-                        round_idx * STEPS_PER_WINDOW
-                    ).tolist()[:_n_win_chunks]
-                if not step_idx_list:
-                    raise RuntimeError(
-                        f"round {round_idx}: step_idx_list is empty after truncation "
-                        f"(num_chunks_in_window={_n_win_chunks}) -- the window holds no chunk yet produced a "
-                        "predicted_clean_window, so rolling_queue and the denoising range have gone out of sync."
-                    )
-                denoising_range = build_denoising_range(
-                    step_indices=step_idx_list,
-                    timesteps=context.timesteps,
-                )
-                prediction = WindowPrediction(
-                    round_index=round_idx,
-                    output_start_frame=int(state.output_frame_count),
-                    predicted_clean_latents=loss_prediction.detach(),
-                    event_index=cur_event_idx,
-                    denoising_range=denoising_range,
-                    dmd_backward_completed=False,
-                )
-                if mode is RollingMode.GENERATOR_DMD_TRAINING:
-                    dmd_backward_handler.on_window(
-                        window_index=len(state.window_predictions),
-                        expected_num_windows=len(context.selected_round_indices),
-                        predicted_clean_window=loss_prediction,
+                    prediction = WindowPrediction(
+                        round_index=round_idx,
                         output_start_frame=int(state.output_frame_count),
-                        history_chunks=tuple(state.finalized_chunks),
-                        previous_window_predictions=tuple(state.window_predictions),
-                        prompt_condition=round_event_cond,
-                        teacher_unconditional_condition=teacher_unconditional_condition,
+                        predicted_clean_latents=loss_prediction.detach(),
+                        event_index=cur_event_idx,
                         denoising_range=denoising_range,
+                        dmd_backward_completed=False,
                     )
-                    prediction.dmd_backward_completed = True
-                    # Release the window's graph before the next window's forward: these two names are not
-                    # rebound until the top of the next iteration, so without this the previous window's
-                    # activations stay alive through it.
-                    del loss_prediction, predicted_clean_window
-                state.window_predictions.append(prediction)
+                    if mode is RollingMode.GENERATOR_DMD_TRAINING:
+                        dmd_backward_handler.on_window(
+                            window_index=len(state.window_predictions),
+                            expected_num_windows=len(context.selected_round_indices),
+                            predicted_clean_window=loss_prediction,
+                            output_start_frame=int(state.output_frame_count),
+                            history_chunks=tuple(state.finalized_chunks),
+                            previous_window_predictions=tuple(state.window_predictions),
+                            prompt_condition=round_event_cond,
+                            teacher_unconditional_condition=teacher_unconditional_condition,
+                            denoising_range=denoising_range,
+                        )
+                        prediction.dmd_backward_completed = True
+                        # Release the window's graph before the next window's forward: these two names are not
+                        # rebound until the top of the next iteration, so without this the previous window's
+                        # activations stay alive through it.
+                        del loss_prediction, predicted_clean_window
+                    state.window_predictions.append(prediction)
 
         # ---- 6. Finalize typed result ----
         if not state.finalized_chunks:

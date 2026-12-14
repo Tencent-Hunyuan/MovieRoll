@@ -25,7 +25,7 @@ all-to-all, concatenates the KV cache, applies RoPE, then dispatches on ``attn_m
   - ``chunk_inference_attention``        : inference regime (one chunk per call)
   - ``kv_recompute_causal``              : img-only block-wise causal (FBCA) recompute of the KV cache, a block per chunk
 
-``attention`` is the FlashAttention-2 no-pad wrapper used by the token refiner.
+``attention`` is the token refiner's no-pad attention, with an SDPA fallback.
 """
 
 import torch
@@ -35,13 +35,14 @@ from movieroll.models.transformers.modules.streaming_attention import (
     full_history_parallel_attention, chunk_inference_attention,
     sink_recent_parallel_attention,
     block_wise_causal_attention_with_prefix,
+    single_chunk_kv_recompute_attention,
 )
 from movieroll.models.transformers.modules.posemb_layers import apply_rotary_emb
 from movieroll.utils.communications import all_gather, all_to_all_4D
 from movieroll.utils.flash_attn_no_pad import (
-    flash_attn,
     flash_attn_no_pad,
     flash_attn_no_pad_v3,
+    is_flash_attn_no_pad_available,
 )
 from movieroll.commons.parallel_states import get_sequence_parallel_state, nccl_info
 
@@ -61,22 +62,34 @@ def attention(
     attn_mask=None,
     causal=False,
 ):
-    """FlashAttention-2 no-pad attention over q/k/v [B, S, H, D], returning [B, S, H*D].
+    """Attention over q/k/v [B, S, H, D], returning [B, S, H*D].
 
-    ``attn_mask`` is a [B, S] bool keep-mask (non-bool masks are cast); padded tokens are dropped before the kernel
-    and restored afterwards.
+    ``attn_mask`` is an optional [B, S] keep-mask for both keys and queries.
     """
 
-    qkv = torch.stack([q, k, v], dim=2)
-
-    if attn_mask is not None and attn_mask.dtype != torch.bool:
+    if attn_mask is not None:
         attn_mask = attn_mask.bool()
 
-    x = flash_attn_no_pad(qkv, attn_mask, causal=causal, dropout_p=drop_rate, softmax_scale=None)
+    if q.is_cuda and q.dtype in (torch.float16, torch.bfloat16) and is_flash_attn_no_pad_available(q.device):
+        qkv = torch.stack([q, k, v], dim=2)
+        keep_mask = attn_mask
+        if keep_mask is None:
+            keep_mask = torch.ones(q.shape[:2], dtype=torch.bool, device=q.device)
+        x = flash_attn_no_pad(qkv, keep_mask, causal=causal, dropout_p=drop_rate, softmax_scale=None)
+    else:
+        key_mask = attn_mask[:, None, None, :] if attn_mask is not None else None
+        if causal and key_mask is not None:
+            positions = torch.arange(q.shape[1], device=q.device)
+            key_mask = key_mask & (positions[:, None] >= positions)
+            causal = False
+        x = F.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+            attn_mask=key_mask, dropout_p=drop_rate, is_causal=causal,
+        ).transpose(1, 2)
+        if attn_mask is not None:
+            x = x.masked_fill(~attn_mask[:, :, None, None], 0)
 
-    b, s, a, d = x.shape
-    out = x.reshape(b, s, -1)
-    return out
+    return x.flatten(2)
 
 def parallel_attention(
     q, k, v,
@@ -279,9 +292,8 @@ def parallel_attention(
     elif attn_mode == "kv_recompute_causal":
         # KV recompute: img-only FBCA with one block per chunk, chunk_i attends to chunks 0..i.
         # noisy_chunk_sizes holds the per-chunk length in tokens (the first one may differ, the rest are equal).
-        num_chunks = len(noisy_chunk_sizes)
-        if num_chunks <= 1:
-            hidden_states = flash_attn(query, key, value, causal=False)
+        if len(noisy_chunk_sizes) <= 1:
+            hidden_states = single_chunk_kv_recompute_attention(query, key, value)
         else:
             regular_chunk_size = noisy_chunk_sizes[-1]
             causal_prefix_key = key[:, :-regular_chunk_size]

@@ -29,6 +29,7 @@ https://github.com/user-attachments/assets/2d4287cd-ae78-4870-8cd9-fec0edb21ecf
 
 ## 🔥 最新动态！
 
+- **[2026.12.14]** 🎉 正式支持消费级显卡运行 `MovieRoll-Distilled`（T2V & I2V）！**最低 12 GB 显存即可运行**（实测峰值显存仅 ~9.9 GiB，支持 1 分钟 / 1,441 帧 864×480 @ 24 fps 长视频生成），支持按显存自动分档（`--vram-mode auto|16gb|24gb|32gb|off`）、分阶段低内存加载（主机内存 < 30 GiB）及 `FA3 → FA2 → SDPA` 注意力后端自动回退。
 - **[2026.11.16]** 🚀 Day-0 支持 [SGLang Diffusion](./sglang_movieroll/README_CN.md) 和 [vLLM-Omni](./vllm_omni_movieroll/README_CN.md)。
 - **[2026.11.16]** 🎉 MovieRoll 代码正式开源！
 
@@ -39,10 +40,10 @@ https://github.com/user-attachments/assets/2d4287cd-ae78-4870-8cd9-fec0edb21ecf
 - [x] 发布训练与推理代码
 - [x] 发布模型权重
 - [x] 支持 SGLang 和 vLLM-Omni
-- [ ] 支持消费级 GPU（如 RTX 4090、RTX 5090）
+- [x] 支持消费级 GPU（RTX 5090 / 4090 / 4070 Ti 等，`MovieRoll-Distilled` 最低 **12 GB 显存**即可运行并支持 1 分钟长视频生成）
 - [ ] 支持 Gradio
 - [ ] 优化推理效率
-- [ ] 支持在线播放模式：边生成、边解码并输出视频
+- [x] 支持在线播放模式：边生成、边解码并输出视频（原生推理已支持 `--stream-playback`）
 
 <a id="overview"></a>
 
@@ -79,22 +80,30 @@ MovieRoll 是一个从 Base 到少步数 Distilled 模型的长视频生成框�
 | 启动配置 | 用途 | 参数 |
 |---|---|---|
 | 8 张 GPU | 可选的多卡推理 | `torchrun --nproc_per_node=8`；`--sp-size 8`、`--shard-world 8` |
-| 1 张 GPU | 默认 Quick Start | `python`；`--sp-size 1`；整条流水线需要能放入单卡显存（96 GB 显存的 GPU 可以放下） |
+| 1 张 GPU（服务器） | 默认 Quick Start（Base 与 Distilled） | `python`；`--sp-size 1`；>= 48 GB 显存走全常驻路径 |
+| 1 张 GPU（消费级，>= 12 GB） | `MovieRoll-Distilled`（T2V & I2V，最长支持 1 分钟） | `python`；`--sp-size 1`；默认 `--vram-mode auto` 自动分档（或手动指定 `16gb` / `24gb` / `32gb`） |
 
 使用其他 GPU 数量时，`--sp-size` 必须同时整除总卡数和模型的 16 个注意力头；启用 FSDP 时，`--shard-world` 也必须整除总卡数，并且是 `--sp-size` 的倍数。单进程推理不使用 FSDP。示例采用 BF16 transformer 计算。
 
-**当前原生推理入口暂不支持 CPU offload。** 后续将增加支持，以便在消费级 GPU 上进行推理。
+**消费级显卡支持（`MovieRoll-Distilled` T2V & I2V）：** 单卡 distilled 推理默认按显存自动选择最优低显存方案（`--vram-mode auto`），**最低 12 GB 显存即可零配置运行**（建议 32 GB 及以上系统内存），也支持通过 `--vram-mode {auto,16gb,24gb,32gb,off}` 手动指定档位：
+
+| `--vram-mode` | 适用显卡 | 卸载 / KV / VAE 策略 | 实测峰值显存（864×480） |
+|---|---|---|---|
+| `16gb` | 12–16 GB 显卡（如 RTX 4070 Ti Super / 4080 / 5070 Ti / 5080 及 12 GB 显卡） | 同步逐块卸载、全 CPU KV、流式 VAE 空间分块 | **~9.8–9.9 GiB**（含 1 分钟 1,441 帧） |
+| `24gb` | 24 GB 显卡（如 RTX 4090 / 3090） | 异步流式逐块卸载、混合 KV（6 GPU + 48 CPU）、非分块 VAE | **~17.8–22 GiB** |
+| `32gb` | 32 GB 显卡（如 RTX 5090） | 异步流式逐块卸载、全 GPU KV、非分块 VAE | **~17.8–22 GiB** |
+| `off` | >= 48 GB 服务器卡（如 A100 / H100 / H200） | 全常驻 GPU 原路径 | 原始路径 |
 
 ```bash
 git clone --single-branch https://github.com/Tencent-Hunyuan/MovieRoll.git && cd MovieRoll
 conda create -n movieroll python=3.12 -y && conda activate movieroll
 pip install -r requirements.txt
-pip install flash-attn --no-build-isolation        # FlashAttention-2，必装
 
-# FlashAttention-3，同样必装（需要 Hopper / sm90 GPU）
+# 消费级显卡可选：注意力后端会自动按 FA3 -> FA2 -> PyTorch SDPA 回退。
+# 如需更高推理速度，可按需安装 FlashAttention-2（Ampere / Ada / Blackwell）或 FlashAttention-3（Hopper / sm90）：
+pip install flash-attn --no-build-isolation        # FlashAttention-2
 git clone --recursive https://github.com/Dao-AILab/flash-attention.git
-cd flash-attention/hopper && pip install . --no-build-isolation && cd ../..
-python -c "import flash_attn, flash_attn_interface"   # 没有任何输出，说明两者都已装好
+cd flash-attention/hopper && pip install . --no-build-isolation && cd ../..  # FlashAttention-3（仅 Hopper）
 ```
 
 <details>

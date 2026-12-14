@@ -60,6 +60,7 @@ from diffusers.utils import BaseOutput
 from diffusers.pipelines.pipeline_utils import DiffusionPipeline
 
 from movieroll.commons.constants import NUM_TRAIN_TIMESTEPS
+from movieroll.commons.offload import auto_offload_model
 from movieroll.commons.streaming_config import RollingStageType, StreamingConfig
 from movieroll.models.text_encoders import TextEncoder
 from movieroll.models.text_encoders.byT5.format_prompt import MultilingualPromptFormat
@@ -120,8 +121,18 @@ class MovieRollStreamingPipeline(DiffusionPipeline):
         vae_precision: str,
         prompt_format_font_path: str,
         prompt_format_color_path: str,
+        execution_device=None,
+        enable_offloading: bool = False,
+        vae_scale_factor: Optional[int] = None,
     ):
         super().__init__()
+
+        if isinstance(execution_device, int):
+            execution_device = torch.device("cuda", execution_device)
+        elif execution_device is not None:
+            execution_device = torch.device(execution_device)
+        self.execution_device = execution_device
+        self.enable_offloading = enable_offloading
 
         self.byt5_max_length = byt5_kwarg["byt5_max_length"]
         self.register_modules(
@@ -139,10 +150,10 @@ class MovieRollStreamingPipeline(DiffusionPipeline):
         self.target_dtype = PRECISION_TO_TYPE[precision]
         self.vae_dtype = PRECISION_TO_TYPE[vae_precision]
 
-        self.vae_scale_factor = 2 ** (len(self.vae.config.block_out_channels) - 1)
+        self.vae_scale_factor = vae_scale_factor if vae is None else 2 ** (len(vae.config.block_out_channels) - 1)
         self.text_len = text_len
 
-        if is_eval:
+        if is_eval and not self.enable_offloading:
             if self.vae is not None:
                 self.vae = self.vae.to(device=device)
             if self.text_encoder is not None:
@@ -153,6 +164,10 @@ class MovieRollStreamingPipeline(DiffusionPipeline):
                 self.byt5_model = self.byt5_model.to(device=device)
 
         self.streaming_config = streaming_config
+
+    @property
+    def _exec_device(self):
+        return self.execution_device if self.execution_device is not None else self.transformer.device
 
     def encode_prompt(
         self,
@@ -205,7 +220,7 @@ class MovieRollStreamingPipeline(DiffusionPipeline):
                 uncond_tokens = negative_prompt
 
             uncond_input = text_encoder.text2tokens(uncond_tokens, data_type="video", max_length=self.text_len)
-            negative_prompt_outputs = text_encoder.encode(uncond_input, data_type="video")
+            negative_prompt_outputs = text_encoder.encode(uncond_input, data_type="video", device=device)
             negative_prompt_embeds = negative_prompt_outputs.hidden_state
 
             negative_attention_mask = negative_prompt_outputs.attention_mask
@@ -224,9 +239,12 @@ class MovieRollStreamingPipeline(DiffusionPipeline):
     def decode_latents(self, latents):
         """Decode latents to pixels in [0, 1], on the CPU in fp32."""
         latents = 1 / self.vae.config.scaling_factor * latents
-        self.vae.enable_tiling()
-        image = self.vae.decode(latents, return_dict=False)[0]
-        self.vae.disable_tiling()
+        with auto_offload_model(self.vae, latents.device, enabled=self.enable_offloading):
+            self.vae.enable_tiling()
+            try:
+                image = self.vae.decode(latents, return_dict=False)[0]
+            finally:
+                self.vae.disable_tiling()
         image = (image / 2 + 0.5).clamp(0, 1)
         # we always cast to float32 as this does not cause significant overhead and is compatible with bfloat16
         image = image.cpu().float()
@@ -493,7 +511,7 @@ class MovieRollStreamingPipeline(DiffusionPipeline):
         selected = [output_latents[i] for i in selected_indices]
         recompute_chunk_sizes = [lat.shape[2] for lat in selected]
 
-        new_latents = torch.cat(selected, dim=2)
+        new_latents = torch.cat(selected, dim=2).to(self._exec_device)
 
         # as in a regular encode, context-noise whatever goes into the KV cache
         new_latents = self._add_context_noise(new_latents, context_noise_fn, use_sp)
@@ -545,35 +563,34 @@ class MovieRollStreamingPipeline(DiffusionPipeline):
         )
         return step_index_expanded
 
-    def _encode_single_event_prompt(
+    def _encode_event_prompts(
         self,
-        prompt,
+        prompts,
         *,
         device,
         negative_prompt,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], dict]:
-        """Encode one event prompt into ``(prompt_embeds, prompt_mask, prompt_embeds_2, extra_kwargs)``.
+    ) -> List[Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], dict]]:
+        """Encode all events, keeping only one text encoder on the execution device at a time when offloading.
 
         The embeddings are CFG-concatenated ``[neg, pos]`` under guidance. ``prompt_embeds_2`` is always None
         (MovieRoll has a single text encoder); the slot stays because callers unpack this tuple positionally.
         """
-        pe, npe, pm, npm = self.encode_prompt(
-            prompt,
-            device,
-            self.do_classifier_free_guidance,
-            negative_prompt,
-        )
+        text_conditions = []
+        use_cfg = self.do_classifier_free_guidance
+        with auto_offload_model(self.text_encoder, device, enabled=self.enable_offloading):
+            for prompt in prompts:
+                pe, npe, pm, npm = self.encode_prompt(prompt, device, use_cfg, negative_prompt)
+                if use_cfg:
+                    pe = torch.cat([npe, pe])
+                    if pm is not None:
+                        pm = torch.cat([npm, pm])
+                text_conditions.append((pe, pm))
 
-        pe2 = None
-
-        extra_kwargs = self._prepare_byt5_embeddings(prompt, device)
-
-        if self.do_classifier_free_guidance:
-            pe = torch.cat([npe, pe])
-            if pm is not None:
-                pm = torch.cat([npm, pm])
-
-        return pe, pm, pe2, extra_kwargs
+        with auto_offload_model(self.byt5_model, device, enabled=self.enable_offloading):
+            return [
+                (pe, pm, None, self._prepare_byt5_embeddings(prompt, device))
+                for prompt, (pe, pm) in zip(prompts, text_conditions)
+            ]
 
     @staticmethod
     def _compute_event_split_indices(
@@ -924,7 +941,7 @@ class MovieRollStreamingPipeline(DiffusionPipeline):
 
         batch_size = 1 if isinstance(prompt, str) else len(prompt)
 
-        device = self.transformer.device
+        device = self._exec_device
         rank = safe_get_rank()
 
         # Encode all event prompts -> all_event_conds
@@ -942,14 +959,11 @@ class MovieRollStreamingPipeline(DiffusionPipeline):
                 "configuration."
             )
 
-        all_event_conds: List[Tuple] = [
-            self._encode_single_event_prompt(
-                event_prompt,
-                device=device,
-                negative_prompt=negative_prompt,
-            )
-            for event_prompt in (event_prompts if has_event_prompts else [prompt])
-        ]
+        all_event_conds = self._encode_event_prompts(
+            event_prompts if has_event_prompts else [prompt],
+            device=device,
+            negative_prompt=negative_prompt,
+        )
 
         if video_length is None:
             raise ValueError("streaming rolling inference requires an explicit video_length")
@@ -1027,126 +1041,128 @@ class MovieRollStreamingPipeline(DiffusionPipeline):
             for ci in range(boundary_chunk, num_chunks):
                 chunk_to_event[ci] = ev_idx + 1
 
-        # i2v: the input frame is output chunk 0. It is written into the KV cache once, at timestep 0 and
-        # without context noise, and is never denoised, so it leaves chunk_sizes. The event splits above are
-        # in full-output-layout coordinates, which is what the pop and the recompute selection compare with.
-        if cond_latents is not None:
-            if cond_latents.shape[2] != chunk_sizes[0] or num_chunks < 2:
-                raise ValueError(
-                    "i2v needs a 1-frame cond_latents and at least one chunk to generate after it, got "
-                    f"cond_latents frames={cond_latents.shape[2]}, chunk_sizes={chunk_sizes[:3]}... (n={num_chunks})"
-                )
-            output_latents.append(cond_latents)
-            current_frame_index = self._encode_clean_chunk_kv(
-                cond_latents,
-                current_frame_index=current_frame_index,
-                target_dtype=target_dtype,
-                autocast_enabled=autocast_enabled,
-            )
-            chunk_sizes = chunk_sizes[1:]
-            chunk_to_event = chunk_to_event[1:]
-            num_chunks = len(chunk_sizes)
-            if rank == 0:
-                print(f"[i2v] input frame pre-encoded into the KV cache; {num_chunks} chunks left to generate")
-
-        context_noise_fn = None
-        if self.streaming_config.context_noise_enabled:
-            sigma_max = self.streaming_config.inference_context_noise
-
-            # The history noise comes from the sample's own generator, the one its chunk noise is drawn from,
-            # so a sample does not depend on the rank it runs on or on the samples before it.
-            def context_noise_fn(latents: torch.Tensor) -> torch.Tensor:
-                return apply_context_noise(
-                    latents, sigma_max=sigma_max, force_equal_sigma=True, generator=generator,
-                )
-            if rank == 0:
-                print("[context-noise] apply_context_noise enabled "
-                      f"(sigma_max={sigma_max}, force_equal_sigma=True)")
-
-        sc = self.streaming_config
-        anneal_cfg = AnnealCFG(
-            num_train_timesteps=NUM_TRAIN_TIMESTEPS,
-            cfg_min=sc.cfg_min,
-            cfg_max=sc.cfg_max,
-        )
-        if rank == 0:
-            print(f"AnnealCFG enabled (cfg_min={sc.cfg_min}, cfg_max={sc.cfg_max})")
-
-        num_channels_latents = self.transformer.config.in_channels
-        latent_h = int(height) // self.vae_scale_factor
-        latent_w = int(width) // self.vae_scale_factor
-        use_sp = get_sequence_parallel_state()
-        tail_chunk_size = chunk_sizes[-1] if chunk_sizes else chunk_size
-
-        outer_progress_bar = tqdm(total=num_chunks, disable=rank != 0)
-
-        def _make_noise(temporal_size: int) -> torch.Tensor:
-            shape = (
-                batch_size, num_channels_latents,
-                temporal_size, latent_h, latent_w,
-            )
-            if use_sp:
-                sp_group = nccl_info.sp_group
-                if dist.get_rank(sp_group) == 0:
-                    noise = torch.randn(
-                        shape,
-                        dtype=target_dtype,
-                        device=device,
-                        generator=generator,
+        with auto_offload_model(self.transformer, device, enabled=self.enable_offloading):
+            outer_progress_bar = None
+            try:
+                # i2v: the input frame is output chunk 0. It is written into the KV cache once, at timestep 0 and
+                # without context noise, and is never denoised, so it leaves chunk_sizes. The event splits above are
+                # in full-output-layout coordinates, which is what the pop and the recompute selection compare with.
+                if cond_latents is not None:
+                    if cond_latents.shape[2] != chunk_sizes[0] or num_chunks < 2:
+                        raise ValueError(
+                            "i2v needs a 1-frame cond_latents and at least one chunk to generate after it, got "
+                            f"cond_latents frames={cond_latents.shape[2]}, chunk_sizes={chunk_sizes[:3]}... (n={num_chunks})"
+                        )
+                    output_latents.append(cond_latents)
+                    current_frame_index = self._encode_clean_chunk_kv(
+                        cond_latents,
+                        current_frame_index=current_frame_index,
+                        target_dtype=target_dtype,
+                        autocast_enabled=autocast_enabled,
                     )
-                else:
-                    noise = torch.empty(
-                        shape, dtype=target_dtype, device=device
+                    chunk_sizes = chunk_sizes[1:]
+                    chunk_to_event = chunk_to_event[1:]
+                    num_chunks = len(chunk_sizes)
+                    if rank == 0:
+                        print(f"[i2v] input frame pre-encoded into the KV cache; {num_chunks} chunks left to generate")
+
+                context_noise_fn = None
+                if self.streaming_config.context_noise_enabled:
+                    sigma_max = self.streaming_config.inference_context_noise
+
+                    # The history noise comes from the sample's own generator, the one its chunk noise is drawn from,
+                    # so a sample does not depend on the rank it runs on or on the samples before it.
+                    def context_noise_fn(latents: torch.Tensor) -> torch.Tensor:
+                        return apply_context_noise(
+                            latents, sigma_max=sigma_max, force_equal_sigma=True, generator=generator,
+                        )
+                    if rank == 0:
+                        print("[context-noise] apply_context_noise enabled "
+                              f"(sigma_max={sigma_max}, force_equal_sigma=True)")
+
+                sc = self.streaming_config
+                anneal_cfg = AnnealCFG(
+                    num_train_timesteps=NUM_TRAIN_TIMESTEPS,
+                    cfg_min=sc.cfg_min,
+                    cfg_max=sc.cfg_max,
+                )
+                if rank == 0:
+                    print(f"AnnealCFG enabled (cfg_min={sc.cfg_min}, cfg_max={sc.cfg_max})")
+
+                num_channels_latents = self.transformer.config.in_channels
+                latent_h = int(height) // self.vae_scale_factor
+                latent_w = int(width) // self.vae_scale_factor
+                use_sp = get_sequence_parallel_state()
+                tail_chunk_size = chunk_sizes[-1] if chunk_sizes else chunk_size
+
+                outer_progress_bar = tqdm(total=num_chunks, disable=rank != 0)
+
+                def _make_noise(temporal_size: int) -> torch.Tensor:
+                    shape = (
+                        batch_size, num_channels_latents,
+                        temporal_size, latent_h, latent_w,
                     )
-                torch.distributed.broadcast(
-                    noise, group_src=0, group=sp_group,
+                    if use_sp:
+                        sp_group = nccl_info.sp_group
+                        if dist.get_rank(sp_group) == 0:
+                            noise = torch.randn(
+                                shape,
+                                dtype=target_dtype,
+                                device=device,
+                                generator=generator,
+                            )
+                        else:
+                            noise = torch.empty(
+                                shape, dtype=target_dtype, device=device
+                            )
+                        torch.distributed.broadcast(
+                            noise, group_src=0, group=sp_group,
+                        )
+                    else:
+                        noise = torch.randn(
+                            shape,
+                            dtype=target_dtype,
+                            device=device,
+                            generator=generator,
+                        )
+                    return noise
+
+                denoise_kwargs = dict(
+                    timesteps=timesteps,
+                    anneal_cfg=anneal_cfg,
+                    target_dtype=target_dtype,
+                    autocast_enabled=autocast_enabled,
+                    steps_per_window=steps_per_window,
                 )
-            else:
-                noise = torch.randn(
-                    shape,
-                    dtype=target_dtype,
-                    device=device,
-                    generator=generator,
+                pop_kwargs = dict(
+                    output_latents=output_latents,
+                    context_noise_fn=context_noise_fn,
+                    use_sp=use_sp,
+                    target_dtype=target_dtype,
+                    autocast_enabled=autocast_enabled,
+                    outer_progress_bar=outer_progress_bar,
+                    event_split_indices=event_split_indices,
                 )
-            return noise
 
-        denoise_kwargs = dict(
-            timesteps=timesteps,
-            anneal_cfg=anneal_cfg,
-            target_dtype=target_dtype,
-            autocast_enabled=autocast_enabled,
-            steps_per_window=steps_per_window,
-        )
-        pop_kwargs = dict(
-            output_latents=output_latents,
-            context_noise_fn=context_noise_fn,
-            use_sp=use_sp,
-            target_dtype=target_dtype,
-            autocast_enabled=autocast_enabled,
-            outer_progress_bar=outer_progress_bar,
-            event_split_indices=event_split_indices,
-        )
-
-        try:
-            current_frame_index = self._generate_strategy_prompt_switch(
-                chunk_sizes=chunk_sizes,
-                chunk_to_event=chunk_to_event,
-                all_event_conds=all_event_conds,
-                window_size=window_size,
-                num_chunks=num_chunks,
-                tail_chunk_size=tail_chunk_size,
-                current_frame_index=current_frame_index,
-                sample_noisy_chunk=_make_noise,
-                denoise_kwargs=denoise_kwargs,
-                pop_kwargs=pop_kwargs,
-                rank=rank,
-            )
-        finally:
-            outer_progress_bar.close()
-
-        # The DiT KV cache and the VAE T-cache are independent; free the former before decoding.
-        self.transformer.kv_cache_manager.clear_kv_cache()
-        self.rolling_queue.clear()
+                current_frame_index = self._generate_strategy_prompt_switch(
+                    chunk_sizes=chunk_sizes,
+                    chunk_to_event=chunk_to_event,
+                    all_event_conds=all_event_conds,
+                    window_size=window_size,
+                    num_chunks=num_chunks,
+                    tail_chunk_size=tail_chunk_size,
+                    current_frame_index=current_frame_index,
+                    sample_noisy_chunk=_make_noise,
+                    denoise_kwargs=denoise_kwargs,
+                    pop_kwargs=pop_kwargs,
+                    rank=rank,
+                )
+            finally:
+                if outer_progress_bar is not None:
+                    outer_progress_bar.close()
+                # Free the DiT cache before the VAE allocates its own.
+                self.transformer.kv_cache_manager.clear_kv_cache()
+                self.rolling_queue.clear()
 
         # VAE decode
         if len(output_latents[0].shape) != 5:
@@ -1167,8 +1183,9 @@ class MovieRollStreamingPipeline(DiffusionPipeline):
             else:
                 latents = latents / self.vae.config.scaling_factor
 
-            with torch.autocast(
-                device_type="cuda", dtype=vae_dtype, enabled=vae_autocast_enabled
+            with (
+                auto_offload_model(self.vae, device, enabled=self.enable_offloading),
+                torch.autocast(device_type="cuda", dtype=vae_dtype, enabled=vae_autocast_enabled),
             ):
                 use_t_cache = (
                     callable(getattr(self.vae, "clear_cache", None))

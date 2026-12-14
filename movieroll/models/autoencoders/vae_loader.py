@@ -95,8 +95,28 @@ def load_vae(
     ckpt = load_file(vae_ckpt, device=str(vae.device))
     vae.load_state_dict(ckpt, strict=True)
 
-    spatial_compression_ratio = vae.config.ffactor_spatial
-    time_compression_ratio = vae.config.ffactor_temporal
+    spatial_compression_ratio, time_compression_ratio = vae_compression_ratios(vae.config, vae_path)
+
+    if vae_precision is not None:
+        vae = vae.to(dtype=PRECISION_TO_TYPE[vae_precision])
+
+    vae.requires_grad_(False)
+
+    if logger is not None:
+        logger.info(f"VAE to dtype: {vae.dtype}")
+
+    if device is not None:
+        vae = vae.to(device)
+
+    vae.eval()
+
+    return vae, vae_path, spatial_compression_ratio, time_compression_ratio
+
+
+def vae_compression_ratios(config, vae_path):
+    """Validate latent geometry without requiring the VAE weights during rollout."""
+    spatial_compression_ratio = config["ffactor_spatial"]
+    time_compression_ratio = config["ffactor_temporal"]
 
     # The temporal compression ratio is a weight-shape contract, and unlike the spatial one it is never read
     # back: the entry points spell the call `vae, _, _, _ = load_vae(...)` and the frame arithmetic hard-codes
@@ -116,26 +136,13 @@ def load_vae(
     # Only one direction of a mismatch is reachable: an `ffactor_spatial` LARGER than the bins imply already
     # trips this class's own `assert i_level < len(block_out_channels) - 1`, while a smaller one builds fine
     # and then the pipelines size latents by one rule and `trainer/model_inputs.py` tiles by the other.
-    derived_spatial = 2 ** (len(vae.config.block_out_channels) - 1)
+    derived_spatial = 2 ** (len(config["block_out_channels"]) - 1)
     if int(spatial_compression_ratio) != derived_spatial:
         raise ValueError(
             f"this VAE's ffactor_spatial ({spatial_compression_ratio}) disagrees with the "
-            f"{derived_spatial} implied by its {len(vae.config.block_out_channels)} "
+            f"{derived_spatial} implied by its {len(config['block_out_channels'])} "
             f"`block_out_channels`. The pipelines size latents by the second and the training input "
             f"pipeline tiles by the first, so the two must match: {vae_path}"
         )
 
-    if vae_precision is not None:
-        vae = vae.to(dtype=PRECISION_TO_TYPE[vae_precision])
-
-    vae.requires_grad_(False)
-
-    if logger is not None:
-        logger.info(f"VAE to dtype: {vae.dtype}")
-
-    if device is not None:
-        vae = vae.to(device)
-
-    vae.eval()
-
-    return vae, vae_path, spatial_compression_ratio, time_compression_ratio
+    return spatial_compression_ratio, time_compression_ratio
