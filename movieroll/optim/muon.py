@@ -129,10 +129,7 @@ class Muon(torch.optim.Optimizer):
                 if g is None:
                     # e.g. vision_in when no window of the step was scored with the image; a zero gradient keeps
                     # `full_tensor` valid
-                    if isinstance(p, DTensor):
-                        g = DTensor.from_local(torch.zeros_like(p.to_local()), p.device_mesh, placements=p.placements)
-                    else:
-                        g = torch.zeros_like(p)
+                    g = torch.zeros_like(p)
                 if g.ndim > 2:
                     g = g.view(g.size(0), -1)
                 assert g is not None
@@ -152,7 +149,7 @@ class Muon(torch.optim.Optimizer):
                 adjusted_lr = self.adjust_lr_for_muon(lr, p.shape)
 
                 p.data.mul_(1 - lr * wd)
-                p.data.add_(u.view(p.shape), alpha=-adjusted_lr)
+                p.data.add_(u.view(p.shape).to(p.device), alpha=-adjusted_lr)
 
             ############################
             #       AdamW backup       #

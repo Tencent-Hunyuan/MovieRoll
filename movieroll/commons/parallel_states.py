@@ -236,7 +236,7 @@ def destroy_sequence_parallel_group():
     dist.destroy_process_group()
 
 
-def init_nccl_process_group(**extra_kwargs):
+def init_nccl_process_group(backend: str = "nccl", **extra_kwargs):
     """`dist.init_process_group(backend="nccl", timeout=3600 s, **extra_kwargs)`, later groups included.
 
     600 s is too short: loading 33 GB of safetensors plus FSDP init across several nodes exceeds it. Every
@@ -250,4 +250,4 @@ def init_nccl_process_group(**extra_kwargs):
     import torch.distributed.distributed_c10d as _c10d
     _c10d.default_pg_nccl_timeout = timeout
     _c10d.default_pg_timeout = timeout
-    dist.init_process_group(backend="nccl", timeout=timeout, **extra_kwargs)
+    dist.init_process_group(backend=backend, timeout=timeout, **extra_kwargs)

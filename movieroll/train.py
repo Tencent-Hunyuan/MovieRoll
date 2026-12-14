@@ -675,6 +675,7 @@ def sample_validation(cfg, device, vae, text_encoder, model,
         byt5_kwarg=byt5_kwarg,
         text_len=cfg.text_len,
         streaming_config=cfg.streaming_config,
+        execution_device=device,
     )
 
     # decode vae to pixel_values
@@ -1007,9 +1008,11 @@ def main(cfg: SFTConfig):
         sp=cfg.sp_size,
         world_size=world_size,
     )
-    init_nccl_process_group()
+    init_nccl_process_group(backend="cpu:gloo,cuda:nccl" if cfg.use_cpu_offload else "nccl")
     torch.cuda.set_device(local_rank)
     device = torch.cuda.current_device()
+    from movieroll.models.transformers.modules.streaming_attention import set_attention_backend
+    set_attention_backend("auto")
     world_mesh = parallel_dims.build_mesh(device_type="cuda")
     if parallel_dims.dp_enabled:
         dp_mesh = world_mesh["dp"]
@@ -1061,7 +1064,7 @@ def main(cfg: SFTConfig):
     # =========================== Build main model ===========================
     logger.info(f"--> loading model from {cfg.dit_weight}")
     # the master weight precision is a setting: fp32 or bf16
-    factor_kwargs = {'device': device,
+    factor_kwargs = {'device': torch.device("cpu") if cfg.use_cpu_offload else device,
                      'dtype': torch.float32 if cfg.master_weight_type == "fp32" else torch.bfloat16}
 
     streaming_config = cfg.build_streaming_config()
@@ -1196,10 +1199,11 @@ def main(cfg: SFTConfig):
 
     # ============================FSDP for text encoder =========================
     logger.info("--> Initializing FSDP for text encoder")
-    from torch.distributed.fsdp import fully_shard
+    from torch.distributed.fsdp import CPUOffloadPolicy, OffloadPolicy, fully_shard
+    te_offload = CPUOffloadPolicy() if cfg.use_cpu_offload else OffloadPolicy()
     for layer in text_encoder.model.layers:
-        fully_shard(layer, mesh=fsdp_mesh, reshard_after_forward=True)
-    fully_shard(text_encoder.model, mesh=fsdp_mesh, reshard_after_forward=False)
+        fully_shard(layer, mesh=fsdp_mesh, reshard_after_forward=True, offload_policy=te_offload)
+    fully_shard(text_encoder.model, mesh=fsdp_mesh, reshard_after_forward=False, offload_policy=te_offload)
     logger.info("--> FSDP for text encoder initialized")
     # ByT5 must not be FSDP-sharded: some ranks have glyph text to encode and others do not, and a rank that
     # skips the forward never joins the all-gather, so the job deadlocks.

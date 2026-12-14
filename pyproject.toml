@@ -26,6 +26,7 @@ dependencies = [
     "tqdm>=4.67.1",
     "psutil",
     "packaging",
+    "modelscope",
 ]
 
 [project.optional-dependencies]
@@ -33,7 +34,6 @@ dependencies = [
 train = [
     "wandb>=0.18.0",
     "webcolors<24",
-    "modelscope",
 ]
 # Build helper for compiling CUDA extensions (FlashAttention / SageAttention)
 build = [

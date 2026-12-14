@@ -125,6 +125,9 @@ def init_distributed():
         world_size = 1
         device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
 
+    if device.type == "cuda":
+        from movieroll.models.transformers.modules.streaming_attention import set_attention_backend
+        set_attention_backend("auto")
     return rank, world_size, device
 
 

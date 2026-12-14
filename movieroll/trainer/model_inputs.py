@@ -175,6 +175,7 @@ def prepare_model_inputs(
     all_out = text_encoder.encode(
         {"input_ids": flat_ids, "attention_mask": flat_mask},
         data_type=data_type,
+        device=device,
     )
     S_enc = all_out.hidden_state.shape[1]
 

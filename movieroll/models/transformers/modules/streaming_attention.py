@@ -169,12 +169,13 @@ def _attention_varlen(query, key, value, *, cu_seqlens_q, cu_seqlens_k, max_seql
                 )[0]
         return out
     if _attention_backend == "sdpa":
-        out = torch.empty_like(query)
         bounds_q, bounds_k = cu_seqlens_q.tolist(), cu_seqlens_k.tolist()
-        for q0, q1, k0, k1 in zip(bounds_q, bounds_q[1:], bounds_k, bounds_k[1:]):
-            if q1 > q0:
-                out[q0:q1] = _attention(query[None, q0:q1], key[None, k0:k1], value[None, k0:k1])[0]
-        return out
+        parts = [
+            _attention(query[None, q0:q1], key[None, k0:k1], value[None, k0:k1])[0]
+            for q0, q1, k0, k1 in zip(bounds_q, bounds_q[1:], bounds_k, bounds_k[1:])
+            if q1 > q0
+        ]
+        return torch.cat(parts, dim=0) if parts else query[:0]
     if _attention_backend == "fa2":
         _, flash_attn_varlen_func = _load_fa2()
         return flash_attn_varlen_func(
