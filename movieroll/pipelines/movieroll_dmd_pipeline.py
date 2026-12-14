@@ -604,6 +604,7 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
         event_timestamps: Optional[List[List[float]]] = None,
         generator: Optional[torch.Generator] = None,
         multitask_type: Optional[str] = None,
+        on_chunk: Optional[Callable[[int, torch.Tensor], None]] = None,
     ) -> RollingResult:
         """Execute one rolling trajectory and return typed state."""
         training_mode = mode in (
@@ -921,6 +922,8 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
             state.output_frame_count += anchor.shape[2]
             state.cached_output_chunk_indices.append(0)
             self._assert_cached_output_identity(state)
+            if on_chunk is not None:
+                on_chunk(0, anchor.detach())
             # The anchor takes no further part in denoising, so drop it from chunk_sizes.
             chunk_sizes = chunk_sizes[1:]
             num_chunks = len(chunk_sizes)
@@ -958,6 +961,8 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
                     state.output_frame_count += clean_chunk.shape[2]
                     state.num_decoded_chunks += 1
                     outer_pbar.update(1)
+                    if on_chunk is not None:
+                        on_chunk(len(state.finalized_chunks) - 1, clean_chunk.detach())
                     break
                 # kv_recompute fires in two cases, as in the base __call__: the cached-chunk count crosses
                 # the threshold, or an event switch. Both plain encode and recompute run the context-noise
@@ -1023,6 +1028,8 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
                 state.output_frame_count += clean_chunk.shape[2]
                 state.num_decoded_chunks += 1
                 outer_pbar.update(1)
+                if on_chunk is not None:
+                    on_chunk(len(state.finalized_chunks) - 1, clean_chunk.detach())
 
             # append a new noisy chunk
             chunk_temporal_size = (
