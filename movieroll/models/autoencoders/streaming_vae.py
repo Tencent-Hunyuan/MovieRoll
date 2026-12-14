@@ -22,7 +22,7 @@ same numerics, same ``state_dict`` keys. On top of it sits an exact T-cache stre
 with ``decode_latent_chunks_streaming`` running one such stream over a whole video.
 
 Streaming is inference-only (``torch.no_grad()`` + ``eval()``), holds one encode and one decode stream
-per instance, and bypasses spatial/temporal tiling. Streaming decode can also be sharded over the latent
+per instance, and optionally tiles the high-resolution decode layers. Streaming decode can also be sharded over the latent
 rows of a process group (``vae.enable_parallel_decode(group)``, see ``row_shard.py``), which computes the
 same function as the single-device stream up to FP16 kernel rounding.
 
@@ -111,6 +111,11 @@ class EncoderStreamState(TemporalStreamState):
 class DecoderStreamState(TemporalStreamState):
     row_shard: Optional[RowShard] = None
 
+    def move_conv_caches(self, device):
+        for cache in self.conv_caches.values():
+            if cache.frames is not None:
+                cache.frames = cache.frames.to(device, non_blocking=True)
+
 
 # ---------------------------------------------------------------------------
 # One-time "streaming ignores tiling" warning (process global)
@@ -122,8 +127,7 @@ def _warn_streaming_ignores_tiling_once() -> None:
     global _STREAMING_TILING_WARNING_EMITTED
     if not _STREAMING_TILING_WARNING_EMITTED:
         warnings.warn(
-            "VAE streaming_mode=True uses T-cache and ignores "
-            "spatial/temporal tiling.",
+            "VAE streaming ignores temporal tiling. Spatial tiling applies only to single-device decode.",
             UserWarning,
             stacklevel=2,
         )
@@ -259,7 +263,7 @@ class AttnBlock(nn.Module):
         return x + self.proj_out(self.attention(x))
 
     def forward_stream(
-        self, x: Tensor, cache: AttentionTCache, max_frames: Optional[int] = None
+        self, x: Tensor, cache: AttentionTCache, max_frames: Optional[int] = None, *, tiled: bool = False
     ) -> Tuple[Tensor, AttentionTCache]:
         h_ = self.norm(x)
         q = self.q(h_)
@@ -283,10 +287,10 @@ class AttnBlock(nn.Module):
             all_k = k_cur
             all_v = v_cur
 
-        mask = prepare_streaming_attention_mask(f, past_tokens, hw, x.dtype, x.device)
-        out = nn.functional.scaled_dot_product_attention(
-            q, all_k, all_v, attn_mask=mask.unsqueeze(0).unsqueeze(0)
-        )
+        mask = None
+        if not tiled or f > 1:
+            mask = prepare_streaming_attention_mask(f, past_tokens, hw, x.dtype, x.device)[None, None]
+        out = nn.functional.scaled_dot_product_attention(q, all_k, all_v, attn_mask=mask)
         out = rearrange(out, "b 1 (f h w) c -> b c f h w", f=f, h=h, w=w, c=c, b=b)
 
         if max_frames is None:
@@ -701,7 +705,7 @@ class Decoder(nn.Module):
         h = self.conv_out(h)
         return h
 
-    def forward_stream(self, z: Tensor, state: DecoderStreamState) -> Tensor:
+    def forward_stream(self, z: Tensor, state: DecoderStreamState, *, stop_level=None) -> Tensor:
         # z to block_in
         repeats = self.block_out_channels[0] // (self.z_channels)
         hc, state.conv_caches["conv_in"] = self.conv_in.forward_stream(z, state.conv_caches["conv_in"])
@@ -710,7 +714,7 @@ class Decoder(nn.Module):
         # middle
         h = self.mid.block_1.forward_stream(h, state, "mid.block_1")
         h, state.attention_caches["mid.attn_1"] = self.mid.attn_1.forward_stream(
-            h, state.attention_caches["mid.attn_1"], state.max_attention_cache_frames
+            h, state.attention_caches["mid.attn_1"], state.max_attention_cache_frames, tiled=stop_level is not None
         )
         h = self.mid.block_2.forward_stream(h, state, "mid.block_2")
 
@@ -720,12 +724,19 @@ class Decoder(nn.Module):
         if shard is not None:
             h = shard.local_rows(h)
 
-        # upsampling
-        for i_level in range(len(self.block_out_channels)):
+        return self.forward_stream_up(h, state, stop_level=stop_level)
+
+    def forward_stream_up(self, h: Tensor, state: DecoderStreamState, start_level=0, stop_level=None) -> Tensor:
+        """Run an interval of upsampling levels, including the output head only on the final interval."""
+        shard = state.row_shard
+        for i_level in range(start_level, stop_level if stop_level is not None else len(self.up)):
             for i_block in range(self.num_res_blocks + 1):
                 h = self.up[i_level].block[i_block].forward_stream(h, state, f"up.{i_level}.block.{i_block}", shard)
             if hasattr(self.up[i_level], "upsample"):
                 h = self.up[i_level].upsample.forward_stream(h, state, f"up.{i_level}.upsample", shard)
+
+        if stop_level is not None:
+            return h
 
         # end
         h = self.norm_out(h)
@@ -818,6 +829,7 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
         self.streaming_max_attention_cache_frames: Optional[int] = DEFAULT_STREAMING_EXACT_ATTENTION_FRAMES
         self._streaming_encode_state: Optional[EncoderStreamState] = None
         self._streaming_decode_state: Optional[DecoderStreamState] = None
+        self._decode_stream_tile_states: Dict[Tuple[int, int], DecoderStreamState] = {}
         self._parallel_decode_group: Optional[dist.ProcessGroup] = None
 
     def enable_temporal_tiling(self, use_tiling: bool = True):
@@ -827,6 +839,8 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
         self.enable_temporal_tiling(False)
 
     def enable_spatial_tiling(self, use_tiling: bool = True):
+        if use_tiling != self.use_spatial_tiling:
+            self._require_no_decode_stream("changing spatial tiling")
         self.use_spatial_tiling = use_tiling
 
     def disable_spatial_tiling(self):
@@ -912,18 +926,47 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
         moments = torch.cat(result_row, dim=-3)
         return moments
 
-    def spatial_tiled_decode(self, z: torch.Tensor):
+    def _decode_stream_tile(self, features, top, left, level):
+        """Include the convolution halo of the final two levels before blending their valid pixels."""
+        radius = 2 * (self.decoder.num_res_blocks + 1) + 1
+        halo = radius + (radius + 1) // 2
+        size = self.tile_sample_min_size // 2
+        start_y, start_x = max(0, top - halo), max(0, left - halo)
+        tile = features[..., start_y:top + size + halo, start_x:left + size + halo]
+        key = (top, left)
+        if key not in self._decode_stream_tile_states:
+            self._decode_stream_tile_states[key] = self._create_stream_state(
+                self._decoder_stream_keys, tile, DecoderStreamState
+            )
+        state = self._decode_stream_tile_states[key]
+        state.move_conv_caches(tile.device)
+        decoded = self.decoder.forward_stream_up(tile, state, start_level=level)
+        state.move_conv_caches('cpu')
+        offset_y, offset_x = 2 * (top - start_y), 2 * (left - start_x)
+        extent = self.tile_sample_min_size
+        return decoded[..., offset_y:offset_y + extent, offset_x:offset_x + extent].float()
+
+    def spatial_tiled_decode(self, z: torch.Tensor, *, stream_state=None):
+        """Keep streaming attention global, tiling only the two highest-resolution decoder levels."""
         B, C, T, H, W = z.shape
         overlap_size = int(self.tile_latent_min_size * (1 - self.tile_overlap_factor))
         blend_extent = int(self.tile_sample_min_size * self.tile_overlap_factor)  # 256 * 0.25 = 64
         row_limit = self.tile_sample_min_size - blend_extent  # 256 - 64 = 192
 
+        if stream_state is not None:
+            level = len(self.decoder.up) - 2
+            scale = self.ffactor_spatial // 2
+            features = self.decoder.forward_stream(z, stream_state, stop_level=level)
+
         rows = []
         for i in range(0, H, overlap_size):
             row = []
             for j in range(0, W, overlap_size):
-                tile = z[:, :, :, i: i + self.tile_latent_min_size, j: j + self.tile_latent_min_size]
-                decoded = self.decoder(tile)
+                if stream_state is not None:
+                    decoded = self._decode_stream_tile(features, i * scale, j * scale, level)
+                else:
+                    tile = z[:, :, :, i: i + self.tile_latent_min_size, j: j + self.tile_latent_min_size]
+                    decoded = self.decoder(tile)
                 row.append(decoded)
             rows.append(row)
 
@@ -938,7 +981,7 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
                 result_row.append(tile[:, :, :, :row_limit, :row_limit])
             result_rows.append(torch.cat(result_row, dim=-1))
         dec = torch.cat(result_rows, dim=-2)
-        return dec
+        return dec.to(features.dtype) if stream_state is not None else dec
 
     def temporal_tiled_decode(self, z: torch.Tensor):
         B, C, T, H, W = z.shape
@@ -1020,6 +1063,7 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
         """Release both the encode and decode streaming state."""
         self._streaming_encode_state = None
         self._streaming_decode_state = None
+        self._decode_stream_tile_states.clear()
 
     def configure_streaming_attention(
         self,
@@ -1182,7 +1226,8 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
         if state is None:
             if z.ndim != 5:
                 raise ValueError(f"streaming decode expects a 5D tensor, got {tuple(z.shape)}")
-            self._warn_if_tiling()
+            if self.use_temporal_tiling or self._parallel_decode_group is not None:
+                self._warn_if_tiling()
             state = self._create_stream_state(
                 self._decoder_stream_keys, z, DecoderStreamState
             )
@@ -1197,7 +1242,10 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
         is_first = state.input_frames_seen == 0
         expected = (T_in - 1) * ft + 1 if is_first else T_in * ft
 
-        decoded = self.decoder.forward_stream(z, state)
+        if self.use_spatial_tiling and state.row_shard is None and max(z.shape[-2:]) > self.tile_latent_min_size:
+            decoded = self.spatial_tiled_decode(z, stream_state=state)
+        else:
+            decoded = self.decoder.forward_stream(z, state)
         if state.row_shard is not None:
             decoded = state.row_shard.gather_rows(decoded)
         if decoded.shape[2] != expected:

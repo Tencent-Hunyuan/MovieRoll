@@ -104,6 +104,7 @@ VAE_PARALLEL_RANKS_EXAMPLE = "0,1;2,3;4,5;6,7"
 OFFLOAD_AUTO_VRAM_GIB = 48
 GROUP_OFFLOAD_AUTO_VRAM_GIB = 36
 KV_CACHE_OFFLOAD_AUTO_VRAM_GIB = 28
+LOW_VRAM_GIB = 20
 
 
 def str_to_bool(value):
@@ -238,11 +239,14 @@ def parse_args(argv=None):
                         help="Stage the text encoders, transformer and VAE on CPU between uses. "
                              f"Auto enables this below {OFFLOAD_AUTO_VRAM_GIB} GiB of VRAM without FSDP.")
     parser.add_argument('--group-offload', choices=('auto', 'true', 'false'), default='auto',
-                        help="Stream transformer blocks from CPU. Requires --offload auto or true. "
+                        help="Offload text encoder and transformer blocks to CPU. Requires --offload auto or true. "
                              f"Auto enables this below {GROUP_OFFLOAD_AUTO_VRAM_GIB} GiB of VRAM without FSDP.")
     parser.add_argument('--kv-cache-offload', choices=('auto', 'true', 'false'), default='auto',
                         help="Keep KV history in pinned CPU memory and prefetch it by layer. "
                              f"Auto enables this below {KV_CACHE_OFFLOAD_AUTO_VRAM_GIB} GiB of VRAM.")
+    parser.add_argument('--vae-spatial-tiling', choices=('auto', 'true', 'false'), default='auto',
+                        help="Tile single-device distilled VAE decode and disable DiT weight prefetch. "
+                             f"Auto enables this below {LOW_VRAM_GIB} GiB of VRAM.")
     parser.add_argument('--vae-parallel-mode', type=str, default='none', choices=list(VAE_PARALLEL_MODES),
                         help="PS-VAE: row-shard the streaming VAE decode across a group of ranks.")
     parser.add_argument('--vae-parallel-ranks', type=str, default=None,
@@ -885,6 +889,7 @@ def sample_validation(args, device, vae, text_encoder, model,
         _, mask_type = get_multitask_mask((target_length - 1) // 4 + 1)
         cond_latents = None
         if input_image is not None:
+            vae.disable_spatial_tiling()
             with auto_offload_model(vae, device, enabled=args.enable_offloading):
                 cond_latents = encode_input_image(
                     vae, args.vae_precision, device, input_image, target_height, target_width
@@ -900,6 +905,7 @@ def sample_validation(args, device, vae, text_encoder, model,
               + (f" \t input_image: {input_image}" if input_image is not None else ""))
 
         if _distilled:
+            vae.enable_spatial_tiling(args.enable_vae_spatial_tiling)
             # One cpu generator for the whole prompt, created OUTSIDE the per-video loop so each pass
             # consumes the next draws from it and the videos differ; re-seeding per pass would make them
             # identical. cpu, not device: a device generator produces a different random stream.
@@ -1050,6 +1056,7 @@ def print_sample_configuration(args, logger, model, world_size, local_rank, rank
     logger.info(f"CPU offload                                      : {args.enable_offloading}")
     logger.info(f"Transformer group offload                        : {args.enable_group_offloading}")
     logger.info(f"KV cache CPU offload                             : {args.enable_kv_cache_offload}")
+    logger.info(f"Streaming VAE spatial tiling                     : {args.enable_vae_spatial_tiling}")
     # ===============================================================================
     # Inference & Validation Configuration
     # ===============================================================================
@@ -1218,6 +1225,10 @@ def main(args):
     args.enable_kv_cache_offload = args.kv_cache_offload == 'true' or (
         args.kv_cache_offload == 'auto' and get_gpu_memory(device) < KV_CACHE_OFFLOAD_AUTO_VRAM_GIB * (1 << 30)
     )
+    low_vram = get_gpu_memory(device) < LOW_VRAM_GIB * (1 << 30)
+    args.enable_vae_spatial_tiling = args.sampling_mode == 'distilled' and args.vae_parallel_mode == 'none' and (
+        args.vae_spatial_tiling == 'true' or (args.vae_spatial_tiling == 'auto' and low_vram)
+    )
     args.resolved_attention_backend = set_attention_backend(args.attention_backend)
     init_nccl_process_group()
     # a device mesh over one rank has no dimension to name; nothing below needs it for a single process
@@ -1359,13 +1370,16 @@ def main(args):
         fully_shard(text_encoder.model, mesh=None)
         logger.info("--> FSDP for text encoder initialized")
     elif args.enable_group_offloading:
-        model.enable_group_offload(
+        from diffusers.hooks import apply_group_offloading
+
+        group_options = dict(
             onload_device=device,
             offload_device=cpu,
             offload_type="block_level",
             num_blocks_per_group=1,
-            use_stream=True,
         )
+        apply_group_offloading(text_encoder.model, **group_options)
+        model.enable_group_offload(**group_options, use_stream=not (low_vram or args.enable_vae_spatial_tiling))
     elif not args.enable_offloading:
         logger.info("--> no FSDP: every rank holds complete weights")
         model.to(device)
