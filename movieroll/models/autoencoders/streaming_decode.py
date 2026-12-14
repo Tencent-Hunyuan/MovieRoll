@@ -27,9 +27,10 @@ import torch
 class StreamingChunkDecoder:
     """Decode latent chunks one at a time, keeping the VAE stream cache alive between them."""
 
-    def __init__(self, vae, *, vae_dtype: torch.dtype, device):
+    def __init__(self, vae, *, vae_dtype: torch.dtype, device, max_chunk_size: int = 0):
         self.vae = vae
         self.vae_dtype = vae_dtype
+        self.max_chunk_size = int(max_chunk_size)
         # `sample_validation` hands over the int index of the current device, callers may pass "cuda" or "cpu".
         if isinstance(device, torch.device):
             self.device = device
@@ -55,20 +56,39 @@ class StreamingChunkDecoder:
             self._opened = True
         return self
 
-    def decode(self, latent_chunk):
-        """Unscale and decode one latent chunk; returns a `[C, T, H, W]` float tensor on the CPU."""
+    def iter_decode(self, latent_chunk):
+        """Unscale and decode one latent chunk in `max_chunk_size` slices, yielding CPU tensors."""
         self.open()
-        latents = latent_chunk.to(self.device, dtype=self.vae_dtype) / self.scaling_factor
-        if self.shift_factor is not None:
-            latents = latents + self.shift_factor
-        with torch.no_grad(), torch.autocast(
-            device_type=self.device.type,
-            dtype=self.vae_dtype,
-            enabled=self.device.type == "cuda" and self.vae_dtype != torch.float32,
-        ):
-            pixel_chunk = self.vae.decode(latents, return_dict=False, streaming_mode=True)[0]
-        self.chunks_decoded += 1
-        return pixel_chunk.cpu()
+        if self.max_chunk_size > 0 and latent_chunk.shape[2] > self.max_chunk_size:
+            sub_chunks = latent_chunk.split(self.max_chunk_size, dim=2)
+        else:
+            sub_chunks = (latent_chunk,)
+        autocast_enabled = self.device.type == "cuda" and self.vae_dtype != torch.float32
+        completed = False
+        try:
+            for sub_chunk in sub_chunks:
+                if not self._opened:
+                    raise RuntimeError("StreamingChunkDecoder was closed mid-iteration")
+                latents = sub_chunk.to(self.device, dtype=self.vae_dtype) / self.scaling_factor
+                if self.shift_factor is not None:
+                    latents = latents + self.shift_factor
+                with torch.no_grad(), torch.autocast(
+                    device_type=self.device.type,
+                    dtype=self.vae_dtype,
+                    enabled=autocast_enabled,
+                ):
+                    pixel_chunk = self.vae.decode(latents, return_dict=False, streaming_mode=True)[0]
+                yield pixel_chunk.cpu()
+            self.chunks_decoded += 1
+            completed = True
+        finally:
+            if not completed:
+                self.close()
+
+    def decode(self, latent_chunk):
+        """Unscale and decode one latent chunk; returns a `[B, C, T, H, W]` tensor on the CPU."""
+        pieces = list(self.iter_decode(latent_chunk))
+        return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=2)
 
     def close(self):
         """Drop the cache, so the next stream starts clean."""

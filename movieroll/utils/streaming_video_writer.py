@@ -21,12 +21,12 @@ while generation continues. `close()` remuxes the result to a plain mp4 (`-c cop
 a finished sample should be.
 """
 
+from collections import deque
 import os
 import subprocess
+import threading
 
 import numpy as np
-
-_CHUNK_BYTES_WARN = 1 << 20
 
 
 def _ffmpeg_exe():
@@ -34,9 +34,21 @@ def _ffmpeg_exe():
     return get_ffmpeg_exe()
 
 
+def _remove_if_exists(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
 def as_numpy(value):
     """Return `value` as a numpy array, without importing torch for callers that pass one."""
-    return value.detach().cpu().numpy() if hasattr(value, "detach") else np.asarray(value)
+    if hasattr(value, "detach"):
+        tensor = value.detach()
+        if getattr(tensor, "is_floating_point", lambda: False)():
+            tensor = tensor.float()
+        return tensor.cpu().numpy()
+    return np.asarray(value)
 
 
 def frames_from_chunk(chunk, already_unit_range=False):
@@ -72,7 +84,7 @@ class FragmentedMp4Writer:
         self._fragmented_path = f"{self.path}.fragmented.mp4"
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         self._frames_written = 0
-        self._closed = False
+        self._published = False
         self._proc = subprocess.Popen(
             [
                 _ffmpeg_exe(), "-y", "-loglevel", "error",
@@ -88,6 +100,48 @@ class FragmentedMp4Writer:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
+        # Drain stderr continuously so ffmpeg cannot stall on a full pipe buffer during long runs.
+        self._stderr_chunks = deque()
+        self._stderr_bytes = 0
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._stderr_thread.start()
+
+    def _drain_stderr(self, limit=8192):
+        try:
+            for chunk in iter(lambda: self._proc.stderr.read(4096), b""):
+                self._stderr_chunks.append(chunk)
+                self._stderr_bytes += len(chunk)
+                while self._stderr_bytes > limit:
+                    self._stderr_bytes -= len(self._stderr_chunks.popleft())
+        finally:
+            self._proc.stderr.close()
+
+    def _stderr_tail(self, limit=2000):
+        self._stderr_thread.join(timeout=2.0)
+        return b"".join(self._stderr_chunks).decode("utf-8", "replace")[-limit:]
+
+    def _close_stdin(self):
+        if self._proc.stdin is not None and not self._proc.stdin.closed:
+            try:
+                self._proc.stdin.close()
+            except BrokenPipeError:
+                pass
+
+    def _stop_proc(self, terminate=False):
+        if terminate:
+            if self._proc.poll() is None:
+                self._proc.terminate()
+            try:
+                code = self._proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                code = self._proc.wait()
+            self._close_stdin()
+        else:
+            self._close_stdin()
+            code = self._proc.wait()
+        self._stderr_thread.join(timeout=2.0)
+        return code
 
     def write(self, frame):
         """Append one `[H, W, 3]` uint8 frame."""
@@ -110,41 +164,41 @@ class FragmentedMp4Writer:
             written += 1
         return written
 
-    def _stderr_tail(self, limit=2000):
-        try:
-            data = self._proc.stderr.read() if self._proc.stderr else b""
-        except Exception:
-            data = b""
-        return data.decode("utf-8", "replace")[-limit:]
-
     def close(self):
         """Finish the fragmented file, remux it losslessly, and leave `path` in place."""
-        if self._closed:
+        if self._published:
             return self.path
-        self._closed = True
-        try:
-            if self._proc.stdin is not None:
-                self._proc.stdin.close()
-            code = self._proc.wait()
-        finally:
-            if self._proc.stderr is not None:
-                self._proc.stderr.close()
+        if self._frames_written == 0:
+            self.abort()
+            return None
+        code = self._stop_proc()
         if code != 0:
+            _remove_if_exists(self._fragmented_path)
             raise RuntimeError(f"ffmpeg exited with {code}: {self._stderr_tail()}")
-        remux = subprocess.run(
-            [
-                _ffmpeg_exe(), "-y", "-loglevel", "error",
-                "-i", self._fragmented_path,
-                "-c", "copy", "-movflags", "+faststart", self.path,
-            ],
-            capture_output=True,
-        )
-        if remux.returncode != 0:
-            raise RuntimeError(
-                f"remux to a plain mp4 failed: {remux.stderr.decode('utf-8', 'replace')[-2000:]}"
+        remux_path = f"{self.path}.remux.mp4"
+        try:
+            remux = subprocess.run(
+                [
+                    _ffmpeg_exe(), "-y", "-loglevel", "error",
+                    "-i", self._fragmented_path,
+                    "-c", "copy", "-movflags", "+faststart", remux_path,
+                ],
+                capture_output=True,
             )
-        os.remove(self._fragmented_path)
+            if remux.returncode != 0:
+                raise RuntimeError(
+                    f"remux to a plain mp4 failed: {remux.stderr.decode('utf-8', 'replace')[-2000:]}"
+                )
+            os.replace(remux_path, self.path)
+        finally:
+            _remove_if_exists(remux_path)
+        _remove_if_exists(self._fragmented_path)
+        self._published = True
         return self.path
+
+    @property
+    def fragmented_path(self):
+        return self._fragmented_path
 
     @property
     def frames_written(self):
@@ -152,18 +206,8 @@ class FragmentedMp4Writer:
 
     def abort(self):
         """Stop without remuxing and drop the partial file."""
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            if self._proc.stdin is not None:
-                self._proc.stdin.close()
-            self._proc.wait()
-        finally:
-            if self._proc.stderr is not None:
-                self._proc.stderr.close()
-            if os.path.exists(self._fragmented_path):
-                os.remove(self._fragmented_path)
+        self._stop_proc(terminate=True)
+        _remove_if_exists(self._fragmented_path)
 
     def __enter__(self):
         return self
