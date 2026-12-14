@@ -70,13 +70,15 @@ def load_text_encoder(
     text_encoder_path=None,
     logger=None,
     device=None,
+    load_in_target_dtype=False,
 ):
     if text_encoder_path is None:
         if text_encoder_type not in TEXT_ENCODER_PATH:
             raise ValueError(f"Unsupported text encoder type: {text_encoder_type}")
         text_encoder_path = TEXT_ENCODER_PATH[text_encoder_type]
 
-    text_encoder = AutoModel.from_pretrained(text_encoder_path, low_cpu_mem_usage=True)
+    dtype = PRECISION_TO_TYPE[text_encoder_precision] if load_in_target_dtype and text_encoder_precision is not None else None
+    text_encoder = AutoModel.from_pretrained(text_encoder_path, low_cpu_mem_usage=True, dtype=dtype)
     
     if hasattr(text_encoder, 'language_model'):
         text_encoder = text_encoder.language_model
@@ -144,6 +146,7 @@ class TextEncoder(nn.Module):
         reproduce: bool = False,
         logger=None,
         device=None,
+        load_in_target_dtype=False,
     ):
         super().__init__()
         self.text_encoder_type = text_encoder_type
@@ -198,6 +201,7 @@ class TextEncoder(nn.Module):
         self.model, self.model_path = load_text_encoder(
             text_encoder_type=self.text_encoder_type,
             text_encoder_precision=self.precision,
+            load_in_target_dtype=load_in_target_dtype,
             text_encoder_path=self.model_path,
             logger=self.logger,
             device=device,

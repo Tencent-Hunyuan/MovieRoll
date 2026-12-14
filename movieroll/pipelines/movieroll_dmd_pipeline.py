@@ -31,6 +31,7 @@ from typing import Callable, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
+from accelerate.utils import send_to_device
 from diffusers.utils.torch_utils import randn_tensor
 from tqdm import tqdm
 
@@ -600,6 +601,7 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
         # Multi-event (multi-shot): with at least two prompts the prompt switches per round; None or a
         # single element means one prompt for the whole rollout.
         event_prompts: Optional[List[str]] = None,
+        precomputed_event_conds: Optional[List[tuple]] = None,
         event_timestamps: Optional[List[List[float]]] = None,
         generator: Optional[torch.Generator] = None,
         multitask_type: Optional[str] = None,
@@ -723,11 +725,9 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
         rank = dist.get_rank() if dist.is_initialized() else 0
         use_multi_event = event_prompts is not None and len(event_prompts) >= 2
 
-        all_event_conds = self._encode_event_prompts(
-            event_prompts or [prompt],
-            device=device,
-            negative_prompt=None,
-        )
+        all_event_conds = precomputed_event_conds
+        if all_event_conds is None:
+            all_event_conds = self._encode_event_prompts(event_prompts or [prompt], device=device, negative_prompt=None)
         prompt_embeds = all_event_conds[0][0]
 
         # ---- 3. chunk_sizes / timesteps / scheduler_wrapper / rolling_queue ----
@@ -946,6 +946,7 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
             outer_pbar = tqdm(total=num_chunks, desc="MovieRoll Rolling DMD", disable=rank != 0)
             self._active_rollout_progress_bar = outer_pbar
 
+            active_event_idx = None
             for round_idx in range(total_rounds):
                 is_prefill = round_idx < window_size
                 rolling_stage = RollingStageType.PREFILL if is_prefill else RollingStageType.DECODE
@@ -1046,7 +1047,11 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
                 # the base pipeline).
                 cleanest_chunk_idx = min(state.num_decoded_chunks, num_chunks - 1)
                 cur_event_idx = context.event_index_by_chunk[cleanest_chunk_idx]
-                round_event_cond = context.event_conditions[cur_event_idx]
+                if cur_event_idx != active_event_idx:
+                    round_event_cond = context.event_conditions[cur_event_idx]
+                    if precomputed_event_conds is not None:
+                        round_event_cond = send_to_device(round_event_cond, device)
+                    active_event_idx = cur_event_idx
 
                 is_selected_round = round_idx in context.selected_round_indices
                 use_uniform_loss = (

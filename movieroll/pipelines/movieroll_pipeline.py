@@ -123,6 +123,7 @@ class MovieRollStreamingPipeline(DiffusionPipeline):
         prompt_format_color_path: str,
         execution_device=None,
         enable_offloading: bool = False,
+        vae_scale_factor: Optional[int] = None,
     ):
         super().__init__()
 
@@ -149,7 +150,7 @@ class MovieRollStreamingPipeline(DiffusionPipeline):
         self.target_dtype = PRECISION_TO_TYPE[precision]
         self.vae_dtype = PRECISION_TO_TYPE[vae_precision]
 
-        self.vae_scale_factor = 2 ** (len(self.vae.config.block_out_channels) - 1)
+        self.vae_scale_factor = vae_scale_factor if vae is None else 2 ** (len(vae.config.block_out_channels) - 1)
         self.text_len = text_len
 
         if is_eval and not self.enable_offloading:

@@ -37,7 +37,7 @@ Reference: [FLUX] https://github.com/black-forest-labs/flux/blob/main/src/flux/m
 """
 
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, Optional, Tuple, Union
 
 import numpy as np
@@ -86,6 +86,18 @@ class AttentionTCache:
     key: Optional[torch.Tensor] = None
     value: Optional[torch.Tensor] = None
     num_frames: int = 0
+    storage: Optional[torch.Tensor] = None
+
+    def append(self, key, value, frames, max_frames):
+        hw = key.shape[-2] // frames
+        start = self.num_frames * hw
+        end = start + key.shape[-2]
+        if self.storage is None:
+            self.storage = key.new_empty((2, *key.shape[:-2], max_frames * hw, key.shape[-1]))
+        self.storage[0, ..., start:end, :].copy_(key)
+        self.storage[1, ..., start:end, :].copy_(value)
+        self.key, self.value = self.storage[..., :end, :].unbind()
+        self.num_frames += frames
 
 
 @dataclass
@@ -110,11 +122,21 @@ class EncoderStreamState(TemporalStreamState):
 @dataclass
 class DecoderStreamState(TemporalStreamState):
     row_shard: Optional[RowShard] = None
+    host_frames: Dict[str, Tensor] = field(default_factory=dict)
 
     def move_conv_caches(self, device):
-        for cache in self.conv_caches.values():
-            if cache.frames is not None:
-                cache.frames = cache.frames.to(device, non_blocking=True)
+        """Reuse each tile's pinned history once the temporal kernel is full."""
+        for name, cache in self.conv_caches.items():
+            frames = cache.frames
+            if frames is None:
+                continue
+            if device == 'cpu' and frames.is_cuda:
+                host = self.host_frames.get(name)
+                if host is None or host.shape != frames.shape:
+                    host = self.host_frames[name] = torch.empty_like(frames, device='cpu', pin_memory=True)
+                cache.frames = host.copy_(frames, non_blocking=True)
+            else:
+                cache.frames = frames.to(device, non_blocking=True)
 
 
 # ---------------------------------------------------------------------------
@@ -127,7 +149,7 @@ def _warn_streaming_ignores_tiling_once() -> None:
     global _STREAMING_TILING_WARNING_EMITTED
     if not _STREAMING_TILING_WARNING_EMITTED:
         warnings.warn(
-            "VAE streaming ignores temporal tiling. Spatial tiling applies only to single-device decode.",
+            "VAE streaming ignores standard tiling. Use enable_streaming_spatial_tiling() for single-device decode.",
             UserWarning,
             stacklevel=2,
         )
@@ -276,14 +298,17 @@ class AttnBlock(nn.Module):
         k_cur = rearrange(k, "b c f h w -> b 1 (f h w) c").contiguous()
         v_cur = rearrange(v, "b c f h w -> b 1 (f h w) c").contiguous()
 
-        if cache.key is not None:
-            if cache.key.shape[-1] != c or cache.key.shape[-2] % hw != 0:
-                raise RuntimeError("attention T-cache channel/HW mismatch with input")
-            past_tokens = cache.key.shape[-2]
+        if cache.key is not None and (cache.key.shape[-1] != c or cache.key.shape[-2] % hw != 0):
+            raise RuntimeError("attention T-cache channel/HW mismatch with input")
+        past_tokens = cache.num_frames * hw
+        fixed = tiled and max_frames is not None and cache.num_frames + f <= max_frames
+        if fixed:
+            cache.append(k_cur, v_cur, f, max_frames)
+            all_k, all_v = cache.key, cache.value
+        elif cache.key is not None:
             all_k = torch.cat([cache.key, k_cur], dim=-2)
             all_v = torch.cat([cache.value, v_cur], dim=-2)
         else:
-            past_tokens = 0
             all_k = k_cur
             all_v = v_cur
 
@@ -293,6 +318,8 @@ class AttnBlock(nn.Module):
         out = nn.functional.scaled_dot_product_attention(q, all_k, all_v, attn_mask=mask)
         out = rearrange(out, "b 1 (f h w) c -> b c f h w", f=f, h=h, w=w, c=c, b=b)
 
+        if fixed:
+            return x + self.proj_out(out), cache
         if max_frames is None:
             new_key = all_k.detach()
             new_value = all_v.detach()
@@ -813,6 +840,7 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
 
         self.use_slicing = False
         self.use_spatial_tiling = False
+        self.use_streaming_spatial_tiling = False
         self.use_temporal_tiling = False
 
         # only relevant if vae tiling is enabled
@@ -839,9 +867,12 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
         self.enable_temporal_tiling(False)
 
     def enable_spatial_tiling(self, use_tiling: bool = True):
-        if use_tiling != self.use_spatial_tiling:
-            self._require_no_decode_stream("changing spatial tiling")
         self.use_spatial_tiling = use_tiling
+
+    def enable_streaming_spatial_tiling(self, use_tiling: bool = True):
+        if use_tiling != self.use_streaming_spatial_tiling:
+            self._require_no_decode_stream("changing streaming spatial tiling")
+        self.use_streaming_spatial_tiling = use_tiling
 
     def disable_spatial_tiling(self):
         self.enable_spatial_tiling(False)
@@ -1226,8 +1257,7 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
         if state is None:
             if z.ndim != 5:
                 raise ValueError(f"streaming decode expects a 5D tensor, got {tuple(z.shape)}")
-            if self.use_temporal_tiling or self._parallel_decode_group is not None:
-                self._warn_if_tiling()
+            self._warn_if_tiling()
             state = self._create_stream_state(
                 self._decoder_stream_keys, z, DecoderStreamState
             )
@@ -1242,7 +1272,7 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
         is_first = state.input_frames_seen == 0
         expected = (T_in - 1) * ft + 1 if is_first else T_in * ft
 
-        if self.use_spatial_tiling and state.row_shard is None and max(z.shape[-2:]) > self.tile_latent_min_size:
+        if self.use_streaming_spatial_tiling and state.row_shard is None and max(z.shape[-2:]) > self.tile_latent_min_size:
             decoded = self.spatial_tiled_decode(z, stream_state=state)
         else:
             decoded = self.decoder.forward_stream(z, state)

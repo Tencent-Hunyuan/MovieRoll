@@ -39,6 +39,11 @@ class KVCacheManager:
     def __init__(self, streaming_config: StreamingConfig, offload_to_cpu: bool = False):
         self.kv_cache_save_dtype = streaming_config.kv_cache_save_dtype
         self.offload_to_cpu = offload_to_cpu
+        self.gpu_prefix = 0
+        self.history_frames = None
+        self.full_history_block_num = streaming_config.full_history_block_num
+        self._slots = {}
+        self.chunk_size = streaming_config.chunk_size
         self._merged_cache = {}
         self.kv_cache_frame_indices = {}
         self.first_layer_name = None
@@ -57,6 +62,9 @@ class KVCacheManager:
 
     def init_kv_cache(self, name_list, hw):
         self.first_layer_name = name_list[0]
+        self._gpu_layers = set(name_list[:self.gpu_prefix])
+        self._history_layers = set(name_list[:self.full_history_block_num])
+        self._slots.clear()
         self._merged_cache = dict.fromkeys(name_list)
         self.kv_cache_frame_indices = {name: [] for name in name_list}
         self.height, self.width = hw
@@ -65,6 +73,7 @@ class KVCacheManager:
             print("KVCacheManager initialized")
 
     def clear_kv_cache(self):
+        self._slots.clear()
         self.first_layer_name = None
         self._merged_cache = {}
         self.kv_cache_frame_indices = {}
@@ -73,18 +82,26 @@ class KVCacheManager:
         if self.verbose and safe_get_rank() == 0:
             print(f"KVCacheManager cleared, is_init: {self.is_init}, kv_cache_frame_indices: {self.kv_cache_frame_indices}")
 
-    def _store(self, new, previous=None):
-        new = new.contiguous().to(dtype=self.kv_cache_save_dtype)
-        if not self.offload_to_cpu:
-            return new if previous is None else torch.cat([previous, new], dim=1)
+    def _store(self, name, key, value, previous=None):
+        pair = tuple(tensor.contiguous().to(dtype=self.kv_cache_save_dtype) for tensor in (key, value))
+        if not self.offload_to_cpu or name in self._gpu_layers:
+            return pair if previous is None else tuple(torch.cat(parts, dim=1) for parts in zip(previous, pair))
 
-        prefix = 0 if previous is None else previous.shape[1]
-        shape = (new.shape[0], prefix + new.shape[1], *new.shape[2:])
-        merged = torch.empty(shape, dtype=new.dtype, device='cpu', pin_memory=True)
-        if previous is not None:
-            merged[:, :prefix].copy_(previous)
-        merged[:, prefix:].copy_(new.detach())
-        return merged
+        prefix = 0 if previous is None else previous[0].shape[1]
+        length = prefix + key.shape[1]
+        slots = self._slots.get(name)
+        if slots is None or slots[0].shape[1] < length:
+            frames = self.history_frames if name in self._history_layers else 2 * self.chunk_size + 1
+            capacity = max(length, (frames or 0) * self.height * self.width)
+            shape = (key.shape[0], capacity, *key.shape[2:])
+            slots = tuple(torch.empty(shape, dtype=tensor.dtype, device='cpu', pin_memory=True) for tensor in pair)
+            if previous is not None:
+                for slot, old in zip(slots, previous):
+                    slot[:, :prefix].copy_(old)
+            self._slots[name] = slots
+        for slot, tensor in zip(slots, pair):
+            slot[:, prefix:length].copy_(tensor.detach())
+        return tuple(slot[:, :length] for slot in slots)
 
     def _update(self, name, new_k, new_v, start_index, end_index):
         prev = self._merged_cache.get(name)
@@ -93,8 +110,7 @@ class KVCacheManager:
             new_shape = (new_k.shape[0], new_k.shape[2], new_k.shape[3])
             if orig_shape != new_shape:
                 raise ValueError(f"KV cache dimension mismatch for {name}: orig_shape {orig_shape}, new_shape {new_shape}")
-        prev_k, prev_v = prev or (None, None)
-        self._merged_cache[name] = (self._store(new_k, prev_k), self._store(new_v, prev_v))
+        self._merged_cache[name] = self._store(name, new_k, new_v, prev)
 
         if name not in self.kv_cache_frame_indices:
             self.kv_cache_frame_indices[name] = []
@@ -199,5 +215,5 @@ class KVCacheManager:
         assert self.is_init, "KVCacheManager is not initialized, call init_kv_cache first"
         if new_k.shape != new_v.shape:
             raise ValueError(f"new_k shape {new_k.shape} must match new_v shape {new_v.shape}")
-        self._merged_cache[name] = (self._store(new_k), self._store(new_v))
+        self._merged_cache[name] = self._store(name, new_k, new_v)
         self.kv_cache_frame_indices[name] = list(new_frame_indices)

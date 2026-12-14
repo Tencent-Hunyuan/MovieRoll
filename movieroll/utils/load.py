@@ -24,6 +24,7 @@ logged. Anything else missing or unexpected raises.
 
 import os
 
+import torch
 from safetensors import safe_open
 
 from movieroll.models.text_encoders import TextEncoder
@@ -41,7 +42,22 @@ def _log(logger, message):
         print(message)
 
 
-def load_hunyuan_state_dict(model, dit_model_name_or_path, logger=None):
+def _load_by_block(model, path, keys):
+    """Bound the resident FP32 checkpoint mapping to one block at a time."""
+    def load(module, prefix, names):
+        with safe_open(path, framework="pt", device="cpu") as checkpoint:
+            module.load_state_dict({key.removeprefix(prefix): checkpoint.get_tensor(key) for key in names})
+
+    for index, block in enumerate(model.double_blocks):
+        prefix = f"double_blocks.{index}."
+        names = {key for key in keys if key.startswith(prefix)}
+        load(block, prefix, names)
+        keys -= names
+    other = torch.nn.ModuleDict({name: child for name, child in model.named_children() if name != "double_blocks"})
+    load(other, "", keys)
+
+
+def load_hunyuan_state_dict(model, dit_model_name_or_path, logger=None, *, by_block=False):
     """Strictly load a .safetensors checkpoint into `model`.
 
     Drops (and logs) only the OPTIONAL_CHECKPOINT_KEY_PREFIXES keys this `model` does not declare; every
@@ -58,25 +74,21 @@ def load_hunyuan_state_dict(model, dit_model_name_or_path, logger=None):
             f"transformer checkpoint must be a .safetensors file, got: {dit_model_name_or_path}"
         )
 
-    state_dict = {}
-    with safe_open(dit_model_name_or_path, framework="pt", device="cpu") as f:
-        for key in f.keys():
-            state_dict[key] = f.get_tensor(key)
-
     # Asking whether this model declares the optional keys is not the forbidden key-set pre-check: it
     # decides nothing about the merged qkv names, and strict=True still judges every other key.
     model_keys = set(model.state_dict())
-    dropped = [
-        k
-        for k in state_dict
-        if k.startswith(OPTIONAL_CHECKPOINT_KEY_PREFIXES) and k not in model_keys
-    ]
-    for key in dropped:
-        state_dict.pop(key)
-    if dropped:
-        _log(logger, f"[load] dropped {len(dropped)} checkpoint keys unused by this model: {sorted(dropped)}")
+    with safe_open(dit_model_name_or_path, framework="pt", device="cpu") as checkpoint:
+        keys = checkpoint.keys()
+        dropped = {key for key in keys if key.startswith(OPTIONAL_CHECKPOINT_KEY_PREFIXES) and key not in model_keys}
+        if dropped:
+            _log(logger, f"[load] dropped {len(dropped)} checkpoint keys unused by this model: {sorted(dropped)}")
+        if not by_block:
+            state_dict = {key: checkpoint.get_tensor(key) for key in keys if key not in dropped}
 
-    model.load_state_dict(state_dict, strict=True)
+    if by_block:
+        _load_by_block(model, dit_model_name_or_path, set(keys) - dropped)
+    else:
+        model.load_state_dict(state_dict, strict=True)
     return model
 
 
@@ -85,10 +97,15 @@ def load_transformer(
     dit_model_name_or_path,
     factor_kwargs=None,
     logger=None,
+    *,
+    by_block=False,
 ):
-    transformer = load_model(model_type, factor_kwargs)
-    transformer = load_hunyuan_state_dict(transformer, dit_model_name_or_path, logger=logger)
-    return transformer
+    if by_block:
+        transformer = load_model(model_type, {**(factor_kwargs or {}), "device": torch.device("meta")})
+        transformer.to_empty(device="cpu")
+    else:
+        transformer = load_model(model_type, factor_kwargs)
+    return load_hunyuan_state_dict(transformer, dit_model_name_or_path, logger=logger, by_block=by_block)
 
 
 def load_text_encoder(
@@ -99,6 +116,7 @@ def load_text_encoder(
     device,
     text_encoder_precision="fp16",
     logger=None,
+    load_in_target_dtype=False,
 ):
     """Build the Qwen2.5-VL text encoder with the values MovieRoll was trained with.
 
@@ -111,6 +129,7 @@ def load_text_encoder(
         text_encoder_path=text_encoder_path,
         max_length=max_length,
         text_encoder_precision=text_encoder_precision,
+        load_in_target_dtype=load_in_target_dtype,
         tokenizer_path=text_encoder_path,
         prompt_template=prompt_template,
         prompt_template_video=prompt_template_video,

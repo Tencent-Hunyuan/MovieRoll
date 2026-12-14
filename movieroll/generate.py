@@ -35,11 +35,12 @@ import gc
 import os
 import random
 from contextlib import ExitStack
+from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
 import torchvision
-from accelerate.utils import set_seed
+from accelerate.utils import send_to_device, set_seed
 from diffusers.utils import check_min_version
 
 from movieroll.commons.constants import (
@@ -50,7 +51,7 @@ from movieroll.commons.constants import (
     MODEL_TYPE,
     NUM_TRAIN_TIMESTEPS,
 )
-from movieroll.commons.offload import auto_offload_model, get_gpu_memory
+from movieroll.commons.offload import auto_offload_model, get_gpu_memory, offload_blocks_synchronously
 from movieroll.commons.profiles import (
     I2V_BUCKET_BASE_SIZE,
     I2V_BUCKET_MAX_RATIO,
@@ -63,10 +64,11 @@ from movieroll.commons.profiles import (
 from movieroll.commons.streaming_config import StreamingConfig
 from movieroll.models.autoencoders.streaming_decode import StreamingChunkDecoder
 from movieroll.models.autoencoders.streaming_vae import (
+    AutoencoderKLConv3D,
     decode_latent_chunks_streaming,
     resolve_streaming_decode_chunk_size,
 )
-from movieroll.models.autoencoders.vae_loader import load_vae
+from movieroll.models.autoencoders.vae_loader import load_vae, vae_compression_ratios
 from movieroll.models.text_encoders import PROMPT_TEMPLATE
 from movieroll.models.text_encoders.byT5 import load_glyph_byT5_v2
 from movieroll.models.transformers.model_configs import MODEL_CONFIG
@@ -105,6 +107,23 @@ OFFLOAD_AUTO_VRAM_GIB = 48
 GROUP_OFFLOAD_AUTO_VRAM_GIB = 36
 KV_CACHE_OFFLOAD_AUTO_VRAM_GIB = 28
 LOW_VRAM_GIB = 20
+
+
+class _VramPreset(NamedTuple):
+    tier: int | None
+    offload: bool
+    group_offload: bool
+    kv_placement: str
+    use_stream: bool
+    vae_spatial_tiling: bool
+
+
+VRAM_PRESETS = {
+    '16gb': _VramPreset(16, True, True, 'CPU', False, True),
+    '24gb': _VramPreset(24, True, True, 'hybrid', True, False),
+    '32gb': _VramPreset(32, True, True, 'GPU', True, False),
+    'off': _VramPreset(None, False, False, 'GPU', True, False),
+}
 
 
 def str_to_bool(value):
@@ -198,7 +217,8 @@ def parse_args(argv=None):
                              "while the video is still being generated, and remux it to a plain mp4 at the end. "
                              "distilled chain, video output (T2V and I2V); it decodes chunk by chunk on the "
                              "saving rank, so it cannot be combined with --vae-parallel-mode.")
-    parser.add_argument('--vae-stream-decode-max-chunk-size', type=int,
+    parser.add_argument('--vae-stream-decode-max-chunk-size', '--stream-decode-max-chunk-size', metavar='N',
+                        type=lambda value: None if value == 'auto' else int(value),
                         dest='vae_stream_decode_max_chunk_size_override',
                         help="Maximum latent frames per VAE decode chunk. Defaults to the model profile "
                              "(4 for released models), with a per-GPU VRAM cap for distilled inference. "
@@ -235,17 +255,24 @@ def parse_args(argv=None):
     parser.add_argument('--use-cpu-offload', type=str_to_bool, nargs='?', const=True, default=False,
                         help="Legacy training-only FSDP2 CPU offload. Use --offload or --group-offload for inference "
                              "without FSDP.")
+    parser.add_argument('--vram-mode', choices=('auto', *VRAM_PRESETS), default='auto',
+                        help="auto (default): select a preset by GPU VRAM for single-GPU distilled inference only. "
+                             "16gb: synchronous block offload, all KV on CPU, tiled VAE (~10 GiB peak). "
+                             "24gb: streamed block offload, hybrid KV, untiled VAE (~18-22 GiB peak). "
+                             "32gb: streamed block offload, GPU KV, untiled VAE (~18-22 GiB peak). "
+                             "off: disable presets for full-GPU inference. Explicit offload, tiling and "
+                             "decode chunk settings override the preset.")
     parser.add_argument('--offload', choices=('auto', 'true', 'false'), default='auto',
                         help="Stage the text encoders, transformer and VAE on CPU between uses. "
-                             f"Auto enables this below {OFFLOAD_AUTO_VRAM_GIB} GiB of VRAM without FSDP.")
+                             f"Auto enables this below {OFFLOAD_AUTO_VRAM_GIB} GiB for single-GPU distilled inference.")
     parser.add_argument('--group-offload', choices=('auto', 'true', 'false'), default='auto',
                         help="Offload text encoder and transformer blocks to CPU. Requires --offload auto or true. "
-                             f"Auto enables this below {GROUP_OFFLOAD_AUTO_VRAM_GIB} GiB of VRAM without FSDP.")
+                             f"Auto enables this below {GROUP_OFFLOAD_AUTO_VRAM_GIB} GiB for single-GPU distilled inference.")
     parser.add_argument('--kv-cache-offload', choices=('auto', 'true', 'false'), default='auto',
-                        help="Keep KV history in pinned CPU memory and prefetch it by layer. "
-                             f"Auto enables this below {KV_CACHE_OFFLOAD_AUTO_VRAM_GIB} GiB of VRAM.")
+                        help="Offload KV to pinned CPU memory (all layers for 16gb, sink-recent for 24gb). "
+                             f"Auto enables this below {KV_CACHE_OFFLOAD_AUTO_VRAM_GIB} GiB for single-GPU distilled inference.")
     parser.add_argument('--vae-spatial-tiling', choices=('auto', 'true', 'false'), default='auto',
-                        help="Tile single-device distilled VAE decode and disable DiT weight prefetch. "
+                        help="Tile single-device distilled VAE decode. "
                              f"Auto enables this below {LOW_VRAM_GIB} GiB of VRAM.")
     parser.add_argument('--vae-parallel-mode', type=str, default='none', choices=list(VAE_PARALLEL_MODES),
                         help="PS-VAE: row-shard the streaming VAE decode across a group of ranks.")
@@ -657,7 +684,7 @@ def _configure_streaming_vae_chunk_size(args, vae, device, logger):
     if args.sampling_mode != "distilled" or args.vae_stream_decode_max_chunk_size_override is not None:
         return
 
-    vram = get_gpu_memory(device)
+    vram = args.effective_vram_bytes
     group = vae.parallel_decode_group
     if group is not None:
         # All PS-VAE ranks must decode identical temporal slices. Use the smallest GPU
@@ -673,7 +700,7 @@ def _configure_streaming_vae_chunk_size(args, vae, device, logger):
         scope = "smallest GPU in the PS-VAE group" if group is not None else "GPU"
         logger.info(
             f"Distilled VAE decode chunk size lowered from {requested} to {resolved} latent frames "
-            f"based on {vram / (1 << 30):.2f} GiB VRAM on the {scope}. "
+            f"based on a {vram / (1 << 30):.2f} GiB VRAM budget for the {scope}. "
             "Use --vae-stream-decode-max-chunk-size to override."
         )
 
@@ -788,11 +815,86 @@ def _load_prompt_inputs(args, logger, dp_degree, dp_rank):
     return (True, prompts, seeds_list, indexs, csv_file_names, event_prompts_list, input_images, total_samples)
 
 
+def _build_pipeline(args, device, vae, text_encoder, model, byt5_kwarg):
+    distilled = args.sampling_mode == "distilled"
+    pipeline_cls = MovieRollDMDPipeline if distilled else MovieRollStreamingPipeline
+    scheduler = FlowMatchStreamingScheduler(
+        num_train_timesteps=NUM_TRAIN_TIMESTEPS,
+        shift=float(args.timestep_shift) if distilled else args.flow_shift,
+    )
+    scale = None
+    if vae is None:
+        scale, _ = vae_compression_ratios(AutoencoderKLConv3D.load_config(args.vae_path), args.vae_path)
+    return pipeline_cls(
+        vae=vae,
+        vae_scale_factor=scale,
+        text_encoder=text_encoder,
+        transformer=model,
+        scheduler=scheduler,
+        precision=args.precision,
+        vae_precision=args.vae_precision,
+        prompt_format_font_path=args.multilingual_prompt_format_font_path,
+        prompt_format_color_path=args.multilingual_prompt_format_color_path,
+        byt5_kwarg=byt5_kwarg,
+        text_len=args.text_len,
+        streaming_config=args.streaming_config,
+        execution_device=device,
+        enable_offloading=args.enable_offloading,
+    )
+
+
+def _sample_size(args, input_image):
+    if input_image is not None and args.i2v_size_from_image:
+        probe = open_input_image(input_image)
+        return _closest_aspect_bucket(probe.height, probe.width)
+    return args.height, args.width
+
+
+def _history_frames(args, event_count):
+    """Bound the fixed KV slots by the longest history between recomputes."""
+    frames = (args.video_length - 1) // 4 + 1
+    if args.kv_recompute_enabled:
+        chunks = max(args.kv_recompute_threshold, 1 + event_count + args.kv_recompute_recent_k)
+        frames = min(frames, chunks * args.chunk_size + 1)
+    return frames
+
+
+def _release_stage():
+    gc.collect()
+    torch.cuda.empty_cache()
+    if hasattr(getattr(torch.accelerator, "memory", None), "empty_host_cache"):
+        torch.accelerator.memory.empty_host_cache()
+
+
 @torch.no_grad()
-def sample_validation(args, device, vae, text_encoder, model,
-                      logger, byt5_kwarg, dp_degree, dp_rank):
+def _preencode_inputs(args, pipeline, inputs, device, logger):
+    """Keep only the CPU conditions between the text, image and rollout stages."""
+    _, _, _, _, _, events, images, _ = inputs
+    pipeline._use_cfg = False
+    conditions = [
+        send_to_device(pipeline._encode_event_prompts(prompts, device=device, negative_prompt=None), "cpu")
+        for prompts in events
+    ]
+    pipeline.register_modules(text_encoder=None, byt5_model=None, byt5_tokenizer=None)
+    _release_stage()
+    logger.info("Released text encoders after prompt encoding")
+
+    anchors = [None] * len(images)
+    if any(images):
+        vae, *_ = load_vae(args.vae_precision, args.vae_path, logger=logger, device=device, streaming=True)
+        vae.disable_spatial_tiling()
+        for index, image in enumerate(images):
+            anchors[index] = encode_input_image(vae, args.vae_precision, device, image, *_sample_size(args, image)).cpu()
+        del vae
+        _release_stage()
+    return list(zip(conditions, anchors))
+
+
+@torch.no_grad()
+def sample_validation(args, device, pipeline, logger, dp_degree, dp_rank, inputs, precomputed=None, *, defer_vae=False):
     logger.info("---------------------------- Sample Stage --------------------------")
-    model.eval()
+    vae = pipeline.vae
+    pending = []
     # the pair exists to avoid an OOM at the start of sampling
     gc.collect()
     torch.cuda.empty_cache()
@@ -803,25 +905,6 @@ def sample_validation(args, device, vae, text_encoder, model,
         # noise and timestep shift come from the distilled profile.
         denoising_step_list = list(args.denoising_step_list)
         context_noise = float(args.context_noise)
-        scheduler = FlowMatchStreamingScheduler(
-            num_train_timesteps=NUM_TRAIN_TIMESTEPS,
-            shift=float(args.timestep_shift),
-        )
-        pipeline = MovieRollDMDPipeline(
-            vae=vae,
-            text_encoder=text_encoder,
-            transformer=model,
-            scheduler=scheduler,
-            precision=args.precision,
-            vae_precision=args.vae_precision,
-            prompt_format_font_path=args.multilingual_prompt_format_font_path,
-            prompt_format_color_path=args.multilingual_prompt_format_color_path,
-            byt5_kwarg=byt5_kwarg,
-            text_len=args.text_len,
-            streaming_config=args.streaming_config,
-            execution_device=device,
-            enable_offloading=args.enable_offloading,
-        )
         pipeline.transformer.kv_cache_manager.verbose = False
         sync_group = "sp_group" if _set_rollout_sync_group(pipeline) else "none"
         # The DMD rollout requires window_size == len(denoising_step_list); failing here points at the
@@ -835,29 +918,9 @@ def sample_validation(args, device, vae, text_encoder, model,
             f"distilled sampling: denoising_step_list={denoising_step_list} "
             f"context_noise={context_noise} sync_group={sync_group}"
         )
-    else:
-        scheduler = FlowMatchStreamingScheduler(
-            num_train_timesteps=NUM_TRAIN_TIMESTEPS,
-            shift=args.flow_shift,
-        )
-        pipeline = MovieRollStreamingPipeline(
-            vae=vae,
-            text_encoder=text_encoder,
-            transformer=model,
-            scheduler=scheduler,
-            precision=args.precision,
-            vae_precision=args.vae_precision,
-            prompt_format_font_path=args.multilingual_prompt_format_font_path,
-            prompt_format_color_path=args.multilingual_prompt_format_color_path,
-            byt5_kwarg=byt5_kwarg,
-            text_len=args.text_len,
-            streaming_config=args.streaming_config,
-            execution_device=device,
-            enable_offloading=args.enable_offloading,
-        )
 
     (use_fixed_prompt, prompts, seeds_list, indexs, csv_file_names, event_prompts_list, input_images,
-     total_samples) = _load_prompt_inputs(args, logger, dp_degree, dp_rank)
+     total_samples) = inputs
 
     for sidx in range(len(prompts)):
         produces_output = dp_rank + sidx * dp_degree < total_samples
@@ -877,23 +940,22 @@ def sample_validation(args, device, vae, text_encoder, model,
         # Without a model folder, i2v is sized by its input image, so a portrait photo does not come back as a
         # landscape video with its top and bottom cropped away; a CSV may then mix aspect ratios because the
         # choice is made per row (see `parse_args`).
-        if input_image is not None and args.i2v_size_from_image:
-            probe = open_input_image(input_image)
-            target_height, target_width = _closest_aspect_bucket(probe.height, probe.width)
-        else:
-            target_height, target_width = args.height, args.width
+        target_height, target_width = _sample_size(args, input_image)
+        if args.enable_kv_cache_offload:
+            pipeline.transformer.kv_cache_manager.history_frames = _history_frames(args, len(event_composed))
 
         # Consumes exactly one global random.random() per sample, i2v rows included, which keeps the RNG
         # stream in step. The mask itself is unused: the transformer input is the t2v layout in both tasks,
         # the i2v image enters through the KV cache only.
         _, mask_type = get_multitask_mask((target_length - 1) // 4 + 1)
-        cond_latents = None
-        if input_image is not None:
+        event_conds, cond_latents = precomputed[sidx] if precomputed is not None else (None, None)
+        if input_image is not None and cond_latents is None:
             vae.disable_spatial_tiling()
             with auto_offload_model(vae, device, enabled=args.enable_offloading):
                 cond_latents = encode_input_image(
                     vae, args.vae_precision, device, input_image, target_height, target_width
                 )
+        if input_image is not None:
             mask_type = "i2v"
 
         if multi_event:
@@ -905,7 +967,6 @@ def sample_validation(args, device, vae, text_encoder, model,
               + (f" \t input_image: {input_image}" if input_image is not None else ""))
 
         if _distilled:
-            vae.enable_spatial_tiling(args.enable_vae_spatial_tiling)
             # One cpu generator for the whole prompt, created OUTSIDE the per-video loop so each pass
             # consumes the next draws from it and the videos differ; re-seeding per pass would make them
             # identical. cpu, not device: a device generator produces a different random stream.
@@ -931,6 +992,7 @@ def sample_validation(args, device, vae, text_encoder, model,
                         mode=RollingMode.SAMPLING,
                         prompt=prompt,
                         event_prompts=list(event_composed),
+                        precomputed_event_conds=event_conds,
                         height=target_height,
                         width=target_width,
                         video_length=target_length,
@@ -952,8 +1014,11 @@ def sample_validation(args, device, vae, text_encoder, model,
                 latents = result.generated_latents
                 if playback is None and args.output_type == "latent":
                     if is_saver:
-                        torch.save(latents.cpu(), os.path.splitext(str(save_path))[0] + ".pt")
-                        logger.info(f'dp_rank {dp_rank} saved distilled latents to {save_path}')
+                        latent_path = os.path.splitext(str(save_path))[0] + ".pt"
+                        torch.save(latents.cpu(), latent_path)
+                        logger.info(f'dp_rank {dp_rank} saved distilled latents to {latent_path}')
+                elif defer_vae:
+                    pending.append((latents.cpu(), save_path))
                 elif playback is None and produces_output and (
                     is_saver or getattr(vae, "parallel_decode_group", None) is not None
                 ):
@@ -1010,9 +1075,7 @@ def sample_validation(args, device, vae, text_encoder, model,
             gc.collect()
             torch.cuda.empty_cache()
 
-    del pipeline
-    gc.collect()
-    torch.cuda.empty_cache()
+    return pending
 
 
 def _build_save_path(args, use_fixed_prompt, csv_file_name, index, dp_rank, sidx):
@@ -1053,9 +1116,12 @@ def print_sample_configuration(args, logger, model, world_size, local_rank, rank
     logger.info(f"DP rank                                          : {dp_rank}")
     logger.info(f"SP size                                          : {args.sp_size}")
     logger.info(f"FSDP sharding strategy                           : {args.fsdp_sharding_strategy}")
+    logger.info(f"VRAM mode                                        : {args.vram_mode}")
     logger.info(f"CPU offload                                      : {args.enable_offloading}")
     logger.info(f"Transformer group offload                        : {args.enable_group_offloading}")
     logger.info(f"KV cache CPU offload                             : {args.enable_kv_cache_offload}")
+    if args.consumer_tier:
+        logger.info(f"Consumer GPU tier                                : {args.consumer_tier} GB ({args.kv_placement} KV)")
     logger.info(f"Streaming VAE spatial tiling                     : {args.enable_vae_spatial_tiling}")
     # ===============================================================================
     # Inference & Validation Configuration
@@ -1135,7 +1201,29 @@ def _resolve_master_weight_type(requested, use_fsdp):
     return requested
 
 
-def _resolve_offloading(offload, group_offload, *, use_fsdp, device=None):
+def _configure_consumer_allocator(tier):
+    """Reuse growing attention workspaces and avoid rounding large pinned KV slots to powers of two."""
+    if not tier or os.getenv('PYTORCH_ALLOC_CONF') or os.getenv('PYTORCH_CUDA_ALLOC_CONF'):
+        return
+    settings = 'expandable_segments:True'
+    if tier == 16 and tuple(map(int, torch.__version__.split('.', 2)[:2])) >= (2, 14):
+        settings += ',pinned_max_round_threshold_mb:32'
+    configure = getattr(torch._C, '_accelerator_setAllocatorSettings', torch.cuda.memory._set_allocator_settings)
+    configure(settings)
+
+
+def _auto_preset(vram):
+    gib = vram / (1 << 30)
+    if gib < LOW_VRAM_GIB:
+        return VRAM_PRESETS['16gb']
+    if gib < KV_CACHE_OFFLOAD_AUTO_VRAM_GIB:
+        return VRAM_PRESETS['24gb']
+    if gib < GROUP_OFFLOAD_AUTO_VRAM_GIB:
+        return VRAM_PRESETS['32gb']
+    return VRAM_PRESETS['off']._replace(offload=gib < OFFLOAD_AUTO_VRAM_GIB)
+
+
+def _resolve_offloading(offload, group_offload, *, use_fsdp, preset):
     """Return the resolved model and group offload flags."""
     if offload == "false" and group_offload == "true":
         raise ValueError("--group-offload true conflicts with --offload false")
@@ -1145,14 +1233,42 @@ def _resolve_offloading(offload, group_offload, *, use_fsdp, device=None):
                              "which already shards weights across GPUs")
         return False, False
 
-    vram = get_gpu_memory(device) if "auto" in (offload, group_offload) else 0
-    enable_group_offloading = group_offload == "true" or (
-        group_offload == "auto" and offload != "false" and vram < GROUP_OFFLOAD_AUTO_VRAM_GIB * (1 << 30)
+    group = preset.group_offload if group_offload == 'auto' else group_offload == 'true'
+    enabled = preset.offload or group if offload == 'auto' else offload == 'true'
+    return enabled, enabled and group
+
+
+def _resolve_memory_policy(args, device, world_size, use_fsdp):
+    consumer_eligible = world_size == 1 and args.sampling_mode == 'distilled'
+    if args.vram_mode == 'auto' and consumer_eligible:
+        args.effective_vram_bytes = get_gpu_memory(device)
+        preset = _auto_preset(args.effective_vram_bytes)
+    else:
+        preset = VRAM_PRESETS['off' if args.vram_mode == 'auto' else args.vram_mode]
+        args.effective_vram_bytes = (preset.tier or OFFLOAD_AUTO_VRAM_GIB) * (1 << 30)
+
+    args.consumer_tier = preset.tier
+    args.enable_offloading, args.enable_group_offloading = _resolve_offloading(
+        args.offload, args.group_offload, use_fsdp=use_fsdp, preset=preset,
     )
-    enable_offloading = enable_group_offloading or offload == "true" or (
-        offload == "auto" and vram < OFFLOAD_AUTO_VRAM_GIB * (1 << 30)
+    args.kv_placement = preset.kv_placement
+    if args.kv_cache_offload == 'false':
+        args.kv_placement = 'GPU'
+    elif args.kv_cache_offload == 'true' and args.kv_placement == 'GPU':
+        args.kv_placement = 'hybrid' if preset.tier else 'CPU'
+    args.enable_kv_cache_offload = args.kv_placement != 'GPU'
+    args.enable_vae_spatial_tiling = args.sampling_mode == 'distilled' and args.vae_parallel_mode == 'none' and (
+        preset.vae_spatial_tiling if args.vae_spatial_tiling == 'auto' else args.vae_spatial_tiling == 'true'
     )
-    return enable_offloading, enable_group_offloading
+    return consumer_eligible and args.enable_offloading, preset.use_stream
+
+
+def _load_decode_vae(args, device, logger, *, load_device):
+    vae, *_ = load_vae(args.vae_precision, args.vae_path, logger=logger, device=load_device, streaming=True)
+    vae.enable_streaming_spatial_tiling(args.enable_vae_spatial_tiling)
+    _setup_vae_parallel_decode(args, vae, device, logger)
+    _configure_streaming_vae_chunk_size(args, vae, device, logger)
+    return vae
 
 
 def main(args):
@@ -1219,16 +1335,9 @@ def main(args):
     )
     torch.cuda.set_device(local_rank)
     device = torch.device("cuda", local_rank)
-    args.enable_offloading, args.enable_group_offloading = _resolve_offloading(
-        args.offload, args.group_offload, use_fsdp=use_fsdp, device=device,
-    )
-    args.enable_kv_cache_offload = args.kv_cache_offload == 'true' or (
-        args.kv_cache_offload == 'auto' and get_gpu_memory(device) < KV_CACHE_OFFLOAD_AUTO_VRAM_GIB * (1 << 30)
-    )
-    low_vram = get_gpu_memory(device) < LOW_VRAM_GIB * (1 << 30)
-    args.enable_vae_spatial_tiling = args.sampling_mode == 'distilled' and args.vae_parallel_mode == 'none' and (
-        args.vae_spatial_tiling == 'true' or (args.vae_spatial_tiling == 'auto' and low_vram)
-    )
+    staged, use_stream = _resolve_memory_policy(args, device, world_size, use_fsdp)
+    defer_vae = staged and not args.stream_playback
+    _configure_consumer_allocator(args.consumer_tier)
     args.resolved_attention_backend = set_attention_backend(args.attention_backend)
     init_nccl_process_group()
     # a device mesh over one rank has no dimension to name; nothing below needs it for a single process
@@ -1255,11 +1364,10 @@ def main(args):
     logger.info(f"Attention backend resolved to {args.resolved_attention_backend} (requested {args.attention_backend})")
     logger.info(f"dp_degree, dp_rank: {dp_degree, dp_rank}")
     # Parse the prompt inputs before the weights load, so a mixed i2v / t2v CSV, a missing input image or a
-    # too short i2v video fails in seconds; sample_validation parses them again for the run.
-    _load_prompt_inputs(args, logger, dp_degree, dp_rank)
+    # too short i2v video fails in seconds.
+    inputs = _load_prompt_inputs(args, logger, dp_degree, dp_rank)
 
     # =========================== Build main model ===========================
-    logger.info(f"--> loading model from {args.dit_weight}")
     master_dtype = PRECISION_TO_TYPE[args.master_weight_type]
     cpu = torch.device("cpu")
     load_device = cpu if args.enable_offloading else device
@@ -1287,15 +1395,16 @@ def main(args):
     factor_kwargs['streaming_config'] = streaming_config
     args.streaming_config = streaming_config
 
-    model = load_transformer(
-        args.model_type,
-        args.dit_weight,
-        factor_kwargs,
-        logger,
-    )
+    def build_transformer():
+        logger.info(f"--> loading model from {args.dit_weight}")
+        model = load_transformer(args.model_type, args.dit_weight, factor_kwargs, logger, by_block=staged)
+        model.kv_cache_manager.offload_to_cpu = args.enable_kv_cache_offload
+        if args.kv_placement == 'hybrid':
+            model.kv_cache_manager.gpu_prefix = model.full_history_block_num
+        return model.eval()
 
-    model.kv_cache_manager.offload_to_cpu = args.enable_kv_cache_offload
-    model.eval()
+    model = None if staged else build_transformer()
+
     # One seed per SP group (rank // sp_size is the group index). No timestep is drawn at inference -- the
     # scheduler's fixed step list is used -- and each sample's noise comes from its own per-sample seed.
     args.local_seed = args.global_seed + rank // args.sp_size
@@ -1304,15 +1413,7 @@ def main(args):
     print(f"dp_rank: {dp_rank}, rank: {rank},  local_seed: {args.local_seed}")
 
     # ============================= Build extra models =========================
-    vae, _, _, _ = load_vae(
-        args.vae_precision,
-        args.vae_path,
-        logger=logger,
-        device=load_device,
-        streaming=True,
-    )
-    _setup_vae_parallel_decode(args, vae, device, logger)
-    _configure_streaming_vae_chunk_size(args, vae, device, logger)
+    vae = None if staged else _load_decode_vae(args, device, logger, load_device=load_device)
     logger.info(f"--> loading text encoder from {args.text_encoder_path}")
     # the text encoder is FSDP-sharded below, so it is first loaded onto the cpu
     text_encoder = load_text_encoder(
@@ -1322,6 +1423,7 @@ def main(args):
         PROMPT_TEMPLATE[args.prompt_template_video],
         cpu,
         text_encoder_precision=args.text_encoder_precision,
+        load_in_target_dtype=staged,
         logger=logger,
     )
 
@@ -1334,9 +1436,24 @@ def main(args):
         byt5_max_length=args.byt5_max_length,
     )
 
-    logger.info(
-        f"  Total parameters = {sum(p.numel() for p in model.parameters()) / 1e6} M"
-    )
+    if args.enable_group_offloading:
+        from diffusers.hooks import apply_group_offloading
+
+        group_options = dict(
+            onload_device=device, offload_device=cpu, offload_type="block_level", num_blocks_per_group=1,
+        )
+        stream_text = bool(args.consumer_tier) and use_stream
+        apply_group_offloading(text_encoder.model, **group_options, use_stream=stream_text, low_cpu_mem_usage=stream_text)
+
+    precomputed = None
+    if staged:
+        pipeline = _build_pipeline(args, device, None, text_encoder, None, byt5_kwarg)
+        del text_encoder, byt5_kwarg
+        precomputed = _preencode_inputs(args, pipeline, inputs, device, logger)
+        model = build_transformer()
+        pipeline.register_modules(transformer=model)
+
+    logger.info(f"  Total parameters = {sum(p.numel() for p in model.parameters()) / 1e6} M")
 
     if use_fsdp:
         # ============================= Build FSDP =========================
@@ -1369,17 +1486,15 @@ def main(args):
             fully_shard(layer, mesh=None)
         fully_shard(text_encoder.model, mesh=None)
         logger.info("--> FSDP for text encoder initialized")
+    elif staged and args.enable_group_offloading and not use_stream:
+        offload_blocks_synchronously(model, device)
     elif args.enable_group_offloading:
-        from diffusers.hooks import apply_group_offloading
-
-        group_options = dict(
-            onload_device=device,
-            offload_device=cpu,
-            offload_type="block_level",
-            num_blocks_per_group=1,
-        )
-        apply_group_offloading(text_encoder.model, **group_options)
-        model.enable_group_offload(**group_options, use_stream=not (low_vram or args.enable_vae_spatial_tiling))
+        stream_from_cpu = staged and args.enable_kv_cache_offload
+        if staged and use_stream and not stream_from_cpu:
+            for param in model.double_blocks.parameters():
+                param.data = param.data.pin_memory()
+            del param
+        model.enable_group_offload(**group_options, use_stream=use_stream, low_cpu_mem_usage=stream_from_cpu)
     elif not args.enable_offloading:
         logger.info("--> no FSDP: every rank holds complete weights")
         model.to(device)
@@ -1391,8 +1506,21 @@ def main(args):
                                dp_degree, dp_rank)
 
     # ============================= Start sample =============================
-    sample_validation(args, device, vae, text_encoder, model,
-                      logger, byt5_kwarg, dp_degree, dp_rank)
+    if not staged:
+        pipeline = _build_pipeline(args, device, vae, text_encoder, model, byt5_kwarg)
+    elif not defer_vae:
+        pipeline.register_modules(vae=_load_decode_vae(args, device, logger, load_device=cpu))
+    pending = sample_validation(args, device, pipeline, logger, dp_degree, dp_rank, inputs, precomputed,
+                                defer_vae=defer_vae)
+    if staged:
+        del pipeline, model, precomputed
+        _release_stage()
+        if pending:
+            vae = _load_decode_vae(args, device, logger, load_device=device)
+            with torch.no_grad():
+                for latents, save_path in pending:
+                    _streaming_decode_and_save(args, vae, device, latents, save_path)
+                    logger.info(f"Saved distilled sample to {save_path}")
     dist.barrier(device_ids=[local_rank])
 
     if get_sequence_parallel_state():

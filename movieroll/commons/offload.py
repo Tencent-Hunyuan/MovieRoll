@@ -14,14 +14,35 @@ def get_gpu_memory(device=None):
 
 
 def is_group_offload_enabled(module):
-    """Check diffusers hook registries without importing private hook modules."""
+    """Recognize synchronous block hooks and diffusers group offloading."""
     if module is None:
         return False
+    if getattr(module, '_sync_block_offload', False):
+        return True
     for submodule in module.modules():
         registry = getattr(submodule, "_diffusers_hook", None)
         if registry is not None and registry.get_hook("group_offloading") is not None:
             return True
     return False
+
+
+def offload_blocks_synchronously(model, device):
+    """Keep the original host weights instead of copying each block back after every call."""
+    def onload(block, inputs):
+        block.to(device, non_blocking=True)
+
+    def restore(block, inputs, output):
+        for param, host in zip(block.parameters(), block._host_weights):
+            param.data = host
+
+    for child in model.children():
+        if child is not model.double_blocks:
+            child.to(device)
+    for block in model.double_blocks:
+        block._host_weights = tuple(param.detach() for param in block.parameters())
+        block.register_forward_pre_hook(onload)
+        block.register_forward_hook(restore, always_call=True)
+    model._sync_block_offload = True
 
 
 @contextmanager
