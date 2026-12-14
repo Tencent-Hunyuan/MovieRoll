@@ -50,6 +50,7 @@ from diffusers.models.modeling_utils import ModelMixin
 from einops import rearrange
 from torch import Tensor, nn
 
+from movieroll.commons.offload import get_gpu_memory
 from movieroll.models.autoencoders.causal_vae import (
     Conv3d,
     DecoderOutput,
@@ -1208,6 +1209,33 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
         if not return_dict:
             return (decoded,)
         return DecoderOutput(sample=decoded)
+
+
+def resolve_streaming_decode_chunk_size(
+    requested_chunk_size: Optional[int],
+    device=None,
+    *,
+    available_vram_bytes: Optional[int] = None,
+) -> Optional[int]:
+    """Cap automatic streaming chunks by the CUDA memory budget.
+
+    The default budget is total device VRAM so chunk boundaries do not depend on the
+    allocator state. A caller can supply a lower budget, such as the minimum in a
+    parallel decode group. CPU and None requests pass through unchanged.
+    """
+    if requested_chunk_size is None:
+        return None
+    if device is not None and not isinstance(device, int) and torch.device(device).type != "cuda":
+        return requested_chunk_size
+    budget = get_gpu_memory(device) if available_vram_bytes is None else available_vram_bytes
+    if budget <= 0 or budget >= 48 * (1 << 30):
+        return requested_chunk_size
+
+    # At 480x864, FP16 decode peaked at 20.2 GiB for one latent frame and 27.4 GiB
+    # for two. Leave space on a 32 GiB GPU for models that remain resident, e.g. FSDP.
+    limit = 1 if budget < 36 * (1 << 30) else 2
+    size = int(requested_chunk_size)
+    return min(size, limit) if size > 0 else limit
 
 
 def decode_latent_chunks_streaming(

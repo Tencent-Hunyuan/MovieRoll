@@ -20,33 +20,57 @@ With batch size 1 the valid tokens are assumed to be a prefix of the sequence: a
 the padded rows are filled with the query values. Larger batches are unpadded / repadded (padded rows are zero).
 """
 
+from functools import lru_cache
+
 import torch
 from einops import rearrange
 
-try:
-    from flash_attn import flash_attn_varlen_qkvpacked_func, flash_attn_func
-    from flash_attn.bert_padding import pad_input, unpad_input
-except Exception:
-    flash_attn_varlen_qkvpacked_func = None
-    flash_attn_func = None
-    pad_input = None
-    unpad_input = None
+
+@lru_cache(maxsize=1)
+def _load_fa2_wrappers():
+    try:
+        from flash_attn import flash_attn_varlen_qkvpacked_func, flash_attn_func
+        from flash_attn.bert_padding import pad_input, unpad_input
+    except Exception:
+        return None
+    return flash_attn_func, flash_attn_varlen_qkvpacked_func, pad_input, unpad_input
+
+
+@lru_cache(maxsize=None)
+def _can_run_fa2_wrappers(device):
+    kernels = _load_fa2_wrappers()
+    if kernels is None:
+        return False
+    dense, packed_attn, _, _ = kernels
+    try:
+        with torch.cuda.device(device), torch.no_grad():
+            q = torch.zeros((1, 1, 1, 64), dtype=torch.bfloat16, device=device)
+            cu = torch.tensor([0, 1], dtype=torch.int32, device=device)
+            dense(q, q, q, causal=False)
+            packed_attn(torch.stack((q[0], q[0], q[0]), dim=1), cu, 1, causal=False)
+            torch.cuda.synchronize(device)
+    except Exception:
+        return False
+    return True
+
+
+def is_flash_attn_no_pad_available(device=None):
+    """Check FA2 import and kernel compatibility on the given CUDA device."""
+    if device is None:
+        if not torch.cuda.is_available():
+            return False
+        device = torch.device("cuda", torch.cuda.current_device())
+    return device.type == "cuda" and _can_run_fa2_wrappers(device)
 
 
 def _require_fa2():
-    if flash_attn_func is None:
+    kernels = _load_fa2_wrappers()
+    if kernels is None:
         raise ImportError(
             "this code path needs FlashAttention-2 (`pip install flash-attn --no-build-isolation`); "
             "it is separate from the FlashAttention-3 kernels used by the streaming attention"
         )
-
-
-try:
-    from flash_attn_interface import flash_attn_varlen_func as flash_attn_varlen_func_v3
-except Exception:
-    # The V3 wrapper below raises ImportError when called, so the absence is reported at the call site
-    # instead of on every process at import time.
-    flash_attn_varlen_func_v3 = None
+    return kernels
 
 
 def fa3_output(result):
@@ -62,7 +86,7 @@ def flash_attn(
     q, k, v, causal=False, dropout_p=0.0, softmax_scale=None, deterministic=False
 ):
     """FlashAttention-2 over dense, unpadded q / k / v [B, S, H, D]; returns [B, S, H, D]."""
-    _require_fa2()
+    flash_attn_func, _, _, _ = _require_fa2()
     return flash_attn_func(
         q=q,
         k=k,
@@ -83,7 +107,7 @@ def flash_attn_no_pad(
     Returns [B, S, H, D].
     """
     # adapted from https://github.com/Dao-AILab/flash-attention/blob/13403e81157ba37ca525890f2f0f2137edf75311/flash_attn/flash_attention.py#L27
-    _require_fa2()
+    _, flash_attn_varlen_qkvpacked_func, pad_input, unpad_input = _require_fa2()
     batch_size = qkv.shape[0]
     seqlen = qkv.shape[1]
     nheads = qkv.shape[-2]
@@ -134,8 +158,10 @@ def flash_attn_no_pad(
 def flash_attn_no_pad_v3(
     qkv, key_padding_mask, causal=False, softmax_scale=None, deterministic=False
 ):
-    if flash_attn_varlen_func_v3 is None:
-        raise ImportError("FlashAttention V3 backend not available")
+    try:
+        from flash_attn_interface import flash_attn_varlen_func as flash_attn_varlen_func_v3
+    except Exception as e:
+        raise ImportError("FlashAttention V3 backend not available") from e
 
     batch_size, seqlen, _, nheads, head_dim = qkv.shape
     query, key, value = qkv.unbind(dim=2)
@@ -163,6 +189,7 @@ def flash_attn_no_pad_v3(
 
         return torch.cat([output.unsqueeze(0), query_remained], dim=1)
 
+    _, _, pad_input, unpad_input = _require_fa2()
     query_unpad, indices, cu_seqlens_q, max_seqlen_q, _ = unpad_input(
         rearrange(query, "b s h d -> b s (h d)"), key_padding_mask
     )

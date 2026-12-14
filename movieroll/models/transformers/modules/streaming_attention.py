@@ -14,7 +14,7 @@
 # of rights and permissions under this agreement.
 # See the License for the specific language governing permissions and limitations under the License.
 
-"""FBCA (Flash Block-wise Causal Attention) and the other streaming attention kernels, on FlashAttention-3.
+"""FBCA (Flash Block-wise Causal Attention) and the other streaming attention kernels.
 
 FBCA is ``block_wise_causal_attention_with_prefix`` and ``block_wise_causal_mm_attn_with_prefix``. An attention
 block is one query unit: it attends bidirectionally inside itself and causally to the blocks before it, plus an
@@ -32,7 +32,7 @@ Inference (one chunk per call, history from the KV cache):
 
 Image queries see the clean history, while the text queries of a block see only that block's [img, txt]. Ragged KV
 sets are packed with ``gather_concat`` and run through the varlen kernel; no explicit attention masks are
-materialized. The kernel is FlashAttention-3, or SageAttention for inference (``set_attention_backend``).
+materialized. The kernel is selected with ``set_attention_backend``.
 """
 
 import functools
@@ -41,7 +41,11 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from movieroll.models.transformers.modules.padding import prefix_pack, prefix_unpack
+from movieroll.utils.flash_attn_no_pad import fa3_output, flash_attn, is_flash_attn_no_pad_available
+
 _fa3_kernels = None
+_fa2_kernels = None
 
 
 def _load_fa3():
@@ -59,25 +63,55 @@ def _load_fa3():
         _fa3_kernels = (func, varlen_func)
     return _fa3_kernels
 
-from movieroll.models.transformers.modules.padding import prefix_pack, prefix_unpack
-from movieroll.utils.flash_attn_no_pad import fa3_output
+def _load_fa2():
+    global _fa2_kernels
+    if _fa2_kernels is None:
+        try:
+            from flash_attn import flash_attn_func, flash_attn_varlen_func
+        except Exception as e:
+            raise ImportError("attention backend 'fa2' needs a working FlashAttention-2 installation") from e
+        _fa2_kernels = (flash_attn_func, flash_attn_varlen_func)
+    return _fa2_kernels
 
-# ══════════════════════════════════════════════════════════════
-#  Attention kernel: FlashAttention-3 (default) or SageAttention
-# ══════════════════════════════════════════════════════════════
-#
-# Every attention call of this module is non-causal and goes through `_attention` / `_attention_varlen`.
-# SageAttention (INT8 Q/K, FP8 P/V on Hopper) is an inference-only speed-up: its kernels have no backward, so the
-# training entry points never select it. `movieroll.generate` selects it with `--attention-backend sage`.
-ATTENTION_BACKENDS = ("fa3", "sage")
+
+ATTENTION_BACKENDS = ("auto", "fa3", "fa2", "sdpa", "sage")
+# Training callers that do not select a backend keep using FA3.
 _attention_backend = "fa3"
 
 
-def set_attention_backend(name):
-    """Route this module's attention through FlashAttention-3 (``"fa3"``) or SageAttention 2 (``"sage"``)."""
-    global _attention_backend
+@functools.lru_cache(maxsize=None)
+def _can_run_flash_attention(name, device):
+    """Check both streaming kernels on the selected GPU before we load model weights."""
+    try:
+        dense, varlen = _load_fa3() if name == "fa3" else _load_fa2()
+        with torch.cuda.device(device), torch.no_grad():
+            q = torch.zeros((1, 1, 1, 64), dtype=torch.bfloat16, device=device)
+            cu = torch.tensor([0, 1], dtype=torch.int32, device=device)
+            dense(q, q, q, causal=False)
+            packed = q.squeeze(0)
+            varlen(
+                packed, packed, packed, cu_seqlens_q=cu, cu_seqlens_k=cu,
+                max_seqlen_q=1, max_seqlen_k=1, causal=False,
+            )
+            torch.cuda.synchronize(device)
+    except Exception:
+        return False
+    return True
+
+
+def resolve_attention_backend(name):
+    """Resolve auto for the current CUDA device and validate explicit backends."""
     if name not in ATTENTION_BACKENDS:
         raise ValueError(f"attention backend must be one of {ATTENTION_BACKENDS}, got {name!r}")
+    if name == "auto":
+        if not torch.cuda.is_available():
+            return "sdpa"
+        device = torch.device("cuda", torch.cuda.current_device())
+        if torch.cuda.get_device_capability(device)[0] == 9 and _can_run_flash_attention("fa3", device):
+            return "fa3"
+        if _can_run_flash_attention("fa2", device):
+            return "fa2"
+        return "sdpa"
     if name == "sage":
         try:
             import sageattention  # noqa: F401
@@ -85,7 +119,16 @@ def set_attention_backend(name):
             raise ImportError("--attention-backend sage needs the `sageattention` package (SageAttention 2)") from e
     if name == "fa3":
         _load_fa3()
-    _attention_backend = name
+    if name == "fa2":
+        _load_fa2()
+    return name
+
+
+def set_attention_backend(name):
+    """Select a streaming attention backend and return its resolved name."""
+    global _attention_backend
+    _attention_backend = resolve_attention_backend(name)
+    return _attention_backend
 
 
 def _attention(query, key, value):
@@ -93,8 +136,22 @@ def _attention(query, key, value):
     if _attention_backend == "sage":
         from sageattention import sageattn
         return sageattn(query, key, value, tensor_layout="NHD", is_causal=False)
+    if _attention_backend == "sdpa":
+        return F.scaled_dot_product_attention(
+            query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2), is_causal=False,
+        ).transpose(1, 2)
+    if _attention_backend == "fa2":
+        flash_attn_func, _ = _load_fa2()
+        return flash_attn_func(query, key, value, causal=False)
     flash_attn_func_v3, _ = _load_fa3()
     return fa3_output(flash_attn_func_v3(query, key, value, causal=False))
+
+
+def single_chunk_kv_recompute_attention(query, key, value):
+    """Preserve the existing FA2 fast path for FA3 and Sage when FA2 is installed."""
+    if _attention_backend in ("fa3", "sage") and is_flash_attn_no_pad_available(query.device):
+        return flash_attn(query, key, value, causal=False)
+    return _attention(query, key, value)
 
 
 def _attention_varlen(query, key, value, *, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k):
@@ -111,6 +168,18 @@ def _attention_varlen(query, key, value, *, cu_seqlens_q, cu_seqlens_k, max_seql
                     query[None, q0:q1], key[None, k0:k1], value[None, k0:k1], tensor_layout="NHD", is_causal=False,
                 )[0]
         return out
+    if _attention_backend == "sdpa":
+        out = torch.empty_like(query)
+        bounds_q, bounds_k = cu_seqlens_q.tolist(), cu_seqlens_k.tolist()
+        for q0, q1, k0, k1 in zip(bounds_q, bounds_q[1:], bounds_k, bounds_k[1:]):
+            if q1 > q0:
+                out[q0:q1] = _attention(query[None, q0:q1], key[None, k0:k1], value[None, k0:k1])[0]
+        return out
+    if _attention_backend == "fa2":
+        _, flash_attn_varlen_func = _load_fa2()
+        return flash_attn_varlen_func(
+            query, key, value, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, causal=False,
+        )
     _, flash_attn_varlen_func_v3 = _load_fa3()
     return fa3_output(flash_attn_varlen_func_v3(
         query, key, value,
