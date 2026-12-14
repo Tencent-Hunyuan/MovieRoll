@@ -72,23 +72,37 @@ DISTILLED: dict[str, Any] = {
 
 NUM_TRAIN_TIMESTEPS = 1000
 
-# The settings a model directory may set differently from the built-in chain: the ones only MovieRoll's stages read,
-# from the chain on the pipeline config, once the directory is loaded (the context noise, the KV recompute policy,
-# whether classifier-free guidance runs and its AnnealCFG range). The request defaults (steps), the geometry and the
-# scheduler are fixed when SGLang resolves the pipeline config, before the directory is read.
-OVERRIDABLE = frozenset(
+# The settings a model directory may set differently from the built-in chain, per chain: the ones that chain's
+# pipeline reads from the chain on the pipeline config, once the directory is loaded (the context noise, the KV
+# recompute policy, whether classifier-free guidance runs and its AnnealCFG range). The request defaults (steps),
+# the geometry and the scheduler are fixed when SGLang resolves the pipeline config, before the directory is read.
+# A key the other chain owns is refused instead of stored and never read.
+_COMMON_OVERRIDABLE = frozenset(
     {
-        "context_noise",
-        "context_noise_enabled",
-        "inference_context_noise",
         "kv_recompute_enabled",
         "kv_recompute_threshold",
         "kv_recompute_recent_k",
-        "use_cfg",
-        "cfg_min",
-        "cfg_max",
     }
 )
+_CHAIN_OVERRIDABLE = {
+    "base": frozenset(
+        {
+            "use_cfg",
+            "cfg_min",
+            "cfg_max",
+            "context_noise_enabled",
+            "inference_context_noise",
+        }
+    ),
+    "distilled": frozenset({"context_noise"}),
+}
+OVERRIDABLE = _COMMON_OVERRIDABLE | _CHAIN_OVERRIDABLE["base"] | _CHAIN_OVERRIDABLE["distilled"]
+
+
+def overridable_for(sampling_mode: str) -> frozenset[str]:
+    """The keys `sampling_mode`'s pipeline reads from ``movieroll_overrides``."""
+    return _COMMON_OVERRIDABLE | _CHAIN_OVERRIDABLE[sampling_mode]
+
 
 # A MovieRoll model folder: the weights and the sampling settings of one checkpoint. Its config.json also names
 # the architecture and the prompt templates, which this package has built in.
@@ -145,17 +159,23 @@ class RollingProfile:
 
 
 def check_overrides(
-    overrides: Optional[Mapping[str, Any]], source: str
+    overrides: Optional[Mapping[str, Any]], source: str, sampling_mode: str
 ) -> dict[str, Any]:
     if not overrides:
         return {}
     if not isinstance(overrides, Mapping):
         raise ValueError(f"{source} must be a mapping, got {type(overrides).__name__}")
-    unknown = sorted(set(overrides) - OVERRIDABLE)
+    allowed = overridable_for(sampling_mode)
+    unknown = sorted(set(overrides) - allowed)
     if unknown:
-        raise ValueError(
-            f"{source}: {unknown} cannot be changed for MovieRoll under SGLang; only {sorted(OVERRIDABLE)} can"
-        )
+        other_chain = sorted(key for key in unknown if key in OVERRIDABLE)
+        not_keys = sorted(set(unknown) - set(other_chain))
+        parts = []
+        if other_chain:
+            parts.append(f"{other_chain} belong to the other chain")
+        if not_keys:
+            parts.append(f"{not_keys} are not overridable")
+        raise ValueError(f"{source}: {'; '.join(parts)}; the {sampling_mode} chain reads {sorted(allowed)}")
     return dict(overrides)
 
 
@@ -170,14 +190,9 @@ class Chain:
     def of(
         cls, sampling_mode: str, overrides: Optional[Mapping[str, Any]] = None
     ) -> "Chain":
-        """The chain with a model directory's ``movieroll_overrides`` applied (`OVERRIDABLE` only)."""
+        """The chain with a model directory's ``movieroll_overrides`` applied (that chain's keys only)."""
         profile = get_profile(sampling_mode)
-        profile.update(check_overrides(overrides, "movieroll_overrides"))
-        if sampling_mode == "distilled" and "use_cfg" in profile:
-            raise ValueError(
-                "movieroll_overrides: use_cfg is a base-chain setting; the distilled chain has no "
-                "classifier-free guidance (it is distilled into the weights)"
-            )
+        profile.update(check_overrides(overrides, "movieroll_overrides", sampling_mode))
         if not isinstance(profile.get("use_cfg", False), bool):
             raise ValueError(
                 f"movieroll_overrides: use_cfg must be true or false, got {profile['use_cfg']!r}"
@@ -248,7 +263,7 @@ class Chain:
     def overrides(self) -> dict[str, Any]:
         """What this chain sets differently from the built-in one."""
         released = get_profile(self.sampling_mode)
-        return {k: v for k, v in self.profile.items() if v != released[k]}
+        return {k: v for k, v in self.profile.items() if k not in released or v != released[k]}
 
     def rolling_profile(self, steps: Optional[int] = None) -> RollingProfile:
         p = self.profile
@@ -308,4 +323,4 @@ def read_model_folder(folder: str) -> tuple[str, dict[str, Any]]:
         for key, value in config.items()
         if key != "sampling_mode" and value != released[key]
     }
-    return mode, check_overrides(overrides, config_path)
+    return mode, check_overrides(overrides, config_path, mode)

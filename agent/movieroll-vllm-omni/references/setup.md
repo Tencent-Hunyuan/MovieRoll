@@ -115,10 +115,11 @@ templates) is refused with the key named.
 
 `movieroll_overrides` is **not** a request field. It goes in `model_index.json` (the builder writes the folder's
 differences there), or in a deploy YAML, in the stage entry next to `devices`:
-`model_config: {movieroll_overrides: {kv_recompute_threshold: 12}}`. Whitelist: `kv_recompute_enabled`, `kv_recompute_threshold`, `kv_recompute_recent_k`,
-`flow_shift`, `use_cfg`, `cfg_min`, `cfg_max`, `context_noise_enabled`, `inference_context_noise`,
-`denoising_step_list`, `timestep_shift`, `context_noise`, `vae_stream_decode_max_chunk_size`. Anything else is an
-error, and the distilled chain additionally requires `window_size == len(denoising_step_list)`.
+`model_config: {movieroll_overrides: {kv_recompute_threshold: 12}}`. Per chain: `kv_recompute_enabled`,
+`kv_recompute_threshold`, `kv_recompute_recent_k`, `vae_stream_decode_max_chunk_size` (both); `flow_shift`,
+`use_cfg`, `cfg_min`, `cfg_max`, `context_noise_enabled`, `inference_context_noise` (base); `denoising_step_list`,
+`timestep_shift`, `context_noise` (distilled). Anything else — including a key the other chain owns — is an error,
+and the distilled chain additionally requires `window_size == len(denoising_step_list)`.
 
 Base guidance lives here, not in the request: `use_cfg` (base only, a boolean) turns classifier-free guidance on or
 off — `false` runs one branch per window instead of two and makes `cfg_parallel_size: 2` a start-up error — and
