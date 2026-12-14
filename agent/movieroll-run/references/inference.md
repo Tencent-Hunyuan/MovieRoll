@@ -121,6 +121,7 @@ CSV rules that cause hangs rather than errors if broken, so they are checked up 
 --global-seed 930             # per-process base: rank uses global_seed + rank // sp_size
 --context-noise 0.15          # overrides the model's sigma; 0 turns it off
 --output-type video           # video (mp4) | pt (decoded tensor, [0,1]) | latent (distilled only)
+--stream-playback             # distilled T2V/I2V: decode & write playable fragmented MP4 per chunk, remux on close
 --output-dir ./outputs        # required
 ```
 
@@ -136,13 +137,37 @@ the range wrong is a classic ~6 dB error.
 --fsdp-sharding-strategy hybrid   # hybrid | full | none
 --vae-parallel-mode none      # none | sp | custom  (PS-VAE row-sharded decode)
 --vae-parallel-ranks "0,1;2,3"    # only with --vae-parallel-mode custom
---use-cpu-offload false       # true is refused: it does not work for inference, see below
+--use-cpu-offload false       # FSDP-only flag, refused for inference; use --vram-mode / --offload instead
 ```
+
+**Consumer GPU / VRAM presets (single-GPU `distilled` T2V & I2V, >= 12 GB VRAM)**:
+
+```
+--vram-mode auto              # auto | 16gb | 24gb | 32gb | off (auto-selects tier by GPU VRAM on single-GPU distilled)
+--offload auto                # auto | true | false (stage-level CPU offload; explicit overrides --vram-mode)
+--group-offload auto          # auto | true | false (block-level text encoder & DiT offload)
+--kv-cache-offload auto       # auto | true | false (pinned CPU KV cache with async GPU prefetch)
+--vae-spatial-tiling auto     # auto | true | false (streaming VAE spatial tiling on final 2 decoder levels)
+--vae-stream-decode-max-chunk-size auto   # alias: --stream-decode-max-chunk-size; auto lowers 4 -> 1 on consumer GPUs
+```
+
+- **`16gb` (`< 20 GiB`, runs on 12 GB+ VRAM GPUs)**: synchronous block offload, all-CPU fixed-slot KV cache,
+  spatial-tiled streaming VAE; measured **~9.8–9.9 GiB** peak VRAM and **< 30 GiB** host RSS (including 1-minute /
+  1,441-frame 864×480 @ 24 fps runs; 32 GB host RAM recommended).
+- **`24gb` (`20–28 GiB`, e.g., RTX 4090)**: streamed block offload, hybrid KV (6 full-history layers on GPU + 48
+  sink-recent layers on CPU), untiled streaming VAE; **~17.8–22 GiB** peak VRAM, bit-exact with `32gb`.
+- **`32gb` (`28–36 GiB`, e.g., RTX 5090)**: streamed block offload, all-GPU KV, untiled streaming VAE; **~17.8–22 GiB**
+  peak VRAM.
+- **`off` (`>= 48 GiB`, server / Hopper)**: full GPU-resident path; automatic consumer defaults never activate on
+  `base`, FSDP, or multi-GPU SP runs.
+- Single-GPU distilled offload uses **staged load & free** (text encoder → pre-encode & free → blockwise DiT load →
+  rollout → free → VAE decode) so host RSS stays under 30 GiB; `--stream-playback` still frees the text encoder
+  before loading the DiT while keeping the VAE loaded for on-the-fly chunk decoding.
 
 **Kernel and precision**:
 
 ```
---attention-backend fa3       # fa3 | sage (SageAttention 2: ~1.4x, not bit-equal)
+--attention-backend auto      # auto | fa3 | fa2 | sdpa | sage (auto probes FA3 -> FA2 -> PyTorch SDPA; sage: ~1.4x, not bit-equal)
 --precision bf16              # bf16 | fp16; autocast dtype of the transformer forward
 --master-weight-type          # fp32 | bf16; default bf16 without FSDP, fp32 with it
 --vae-precision fp16
@@ -252,6 +277,13 @@ the function computed does not change), and an all-gather hands every rank the c
 (`models/autoencoders/row_shard.py`). `split_rows` needs at least one row per rank — at 480p there are only 30
 latent rows.
 
+On consumer GPUs (`--vram-mode 16gb` or `--vae-spatial-tiling true`), `enable_streaming_spatial_tiling(True)` tiles
+only the final two high-resolution decoder levels (256×256 pixel tiles with exact convolution halo and 64 px linear
+blend) while keeping bottleneck streaming attention global (with preallocated fixed-storage `AttentionTCache` to
+avoid allocator sawtooth). This flag is separate from `enable_tiling()`, so DMD training validation on Hopper keeps
+its untiled streaming decode contract. Offline distilled MP4 saving (`_streaming_decode_and_save`) reuses
+`StreamingChunkDecoder` + `FragmentedMp4Writer` for O(1) host-RAM decoding.
+
 Beyond `DEFAULT_STREAMING_EXACT_ATTENTION_FRAMES` (361 latent frames, about one minute at 24 fps) the VAE's
 bottleneck attention becomes a sliding window, which **is** an approximation; `configure_streaming_attention`
 sets or disables that budget.
@@ -275,11 +307,11 @@ sets or disables that budget.
 | `--shard-world=N must be divisible by --sp-size=M` | topology | align the two |
 | `--shard-world must be in [1, W], got N` / `world_size=W must be divisible by --shard-world=N` | FSDP on fewer GPUs than the default `--shard-world 8`, or a non-divisor | `--shard-world` a divisor of the GPU count, or `--fsdp-sharding-strategy none` |
 | `world_size=W must be divisible by --sp-size=M` | topology without FSDP | an `--sp-size` that divides the GPU count |
-| `--use-cpu-offload does not work for inference` | `--use-cpu-offload true` | drop the flag; spread memory with FSDP or `--vae-parallel-mode` instead |
+| `--use-cpu-offload does not work for inference` | `--use-cpu-offload true` | drop the flag; on single-GPU distilled use `--vram-mode auto` / `16gb` / `24gb` / `32gb` (or FSDP / `--vae-parallel-mode` on multi-GPU) |
 | `--master-weight-type bf16 cannot be sharded with FSDP` | precision | drop the flag (fp32 is the FSDP default) or `--fsdp-sharding-strategy none` |
 | `FlashAttention only supports fp16, bf16, and fp8_e4m3 data type` | tried fp32 | `--precision bf16` |
 | hang after the weights load, no error | a rank-dependent branch or random draw (mixed CSV rows are refused before loading) | never make a code path depend on the rank |
-| OOM in the VAE decode on one GPU | the decode is already streamed in chunks of `vae_stream_decode_max_chunk_size` (4) latent frames; what remains is one chunk's full-resolution activations and caches next to the resident weights | `--vae-parallel-mode sp` on several GPUs, which row-shards every chunk's decode |
+| OOM in the VAE decode on one GPU | resident weights + 4-frame full-resolution activations exceed VRAM | on single-GPU distilled use `--vram-mode 16gb` (or `--vae-spatial-tiling true --vae-stream-decode-max-chunk-size 1`); on multi-GPU use `--vae-parallel-mode sp` |
 | `Total num of latent frames N (cond: ..., noisy: ...) exceeds max_num_latent_frames 120` | KV recompute off | keep `kv_recompute_enabled: true` |
 | `KV recompute would exceed RoPE capacity: (kv_recompute_threshold(T) + window_size(W)) * chunk_size(C) + 1 = P > max_num_latent_frames(M)` | `kv_recompute_threshold` raised in `config.json` (refused by `StreamingConfig.validate` before the weights load) | lower the threshold (18 in the released models) |
 | video drifts or degrades late in a long run | context noise / recompute disabled | keep the model's own `context-noise`; do not turn recompute off |

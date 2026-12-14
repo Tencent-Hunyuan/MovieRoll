@@ -68,8 +68,15 @@ sp_size:要整除 16(注意力头数)⇒ 1、2、4、8、16;且 world_size % sp_
 **推理。** 按 `references/inference.md` 拼命令。多卡用 `torchrun`,单卡用 `python` 加 `--sp-size 1`:
 
 ```bash
+# 多卡服务器（8 卡）
 torchrun --nproc_per_node=8 generate_movieroll.py \
   --model ckpts/movieroll/distilled/t2v --sp-size 8 \
+  --prompt "..." --output-dir ./outputs
+
+# 单卡消费级显卡（>= 12 GB 显存，MovieRoll-Distilled T2V/I2V，最长支持 1 分钟）：
+# 默认 --vram-mode auto 自动匹配 16gb / 24gb / 32gb / off；加 --stream-playback 可边生成边输出可播放 MP4
+python generate_movieroll.py \
+  --model ckpts/movieroll/distilled/t2v --sp-size 1 \
   --prompt "..." --output-dir ./outputs
 ```
 

@@ -73,8 +73,15 @@ faster than a round trip.
 `python` with `--sp-size 1`:
 
 ```bash
+# Multi-GPU (8x Hopper / server)
 torchrun --nproc_per_node=8 generate_movieroll.py \
   --model ckpts/movieroll/distilled/t2v --sp-size 8 \
+  --prompt "..." --output-dir ./outputs
+
+# Single consumer GPU (>= 12 GB VRAM, MovieRoll-Distilled T2V/I2V, up to 1 min):
+# --vram-mode auto detects 16gb / 24gb / 32gb / off automatically; add --stream-playback for on-the-fly MP4 output
+python generate_movieroll.py \
+  --model ckpts/movieroll/distilled/t2v --sp-size 1 \
   --prompt "..." --output-dir ./outputs
 ```
 
