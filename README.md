@@ -97,7 +97,8 @@ For other GPU counts, `--sp-size` must divide both the GPU count and the model's
 ```bash
 git clone --single-branch https://github.com/Tencent-Hunyuan/MovieRoll.git && cd MovieRoll
 conda create -n movieroll python=3.12 -y && conda activate movieroll
-pip install -r requirements.txt
+pip install -e .                              # core inference & training (or: pip install -r requirements.txt)
+# pip install -e ".[train]"                   # optional: wandb, webcolors, modelscope for training
 
 # Optional on consumer GPUs: attention automatically falls back FA3 -> FA2 -> PyTorch SDPA.
 # Install FlashAttention-2 (Ampere / Ada / Blackwell) and/or FlashAttention-3 (Hopper / sm90) for faster inference:
@@ -107,15 +108,26 @@ cd flash-attention/hopper && pip install . --no-build-isolation && cd ../..  # F
 ```
 
 <details>
-<summary>⚡ Optional: SageAttention</summary>
+<summary>⚡ Optional: SageAttention 2 (Hopper & Consumer GPUs: RTX 30/40/50 Series)</summary>
 
-SageAttention speeds up sampling by about 1.4×. Install it from the commit below (the `v2.2.0` release has a kernel
-bug), then add `--attention-backend sage` to an inference command. The videos are very close to the default
-FlashAttention-3 output, but not bit-identical.
+SageAttention speeds up DiT sampling by about **1.4×–1.5×** (verified on Hopper `sm90` and single-GPU RTX 5090 `sm120`
+with `--vram-mode auto`: 81-frame DiT rollout drops from 33 s to 23 s). Install from the verified commit **`eed55af`**
+(fixes the `v2.2.0` tag Hopper kernel bug and adds CUDA stream / device-guard / int64-offset / Blackwell fixes), then
+pass `--attention-backend sage`. Outputs are visually very close to default FA3/SDPA, but not bit-identical.
+
+Minimum CUDA Toolkit versions by GPU architecture: Ampere (`8.0`/`8.6`, RTX 3090) ≥ 12.0 · Hopper (`9.0`, H100/H200) ≥ 12.3 · Ada (`8.9`, RTX 4090/4070 Ti) ≥ 12.4 · Blackwell (`12.0`, RTX 5090/5080/5070 Ti) ≥ 12.8.
 
 ```bash
+# PyTorch <= 2.13:
+pip install -e ".[sage]" --no-build-isolation
+
+# Or build from source (recommended when targeting a specific arch or on PyTorch >= 2.14):
 git clone https://github.com/thu-ml/SageAttention.git && cd SageAttention
-git checkout d1a57a5 && pip install . --no-build-isolation && cd ..
+git checkout eed55af
+# If using PyTorch >= 2.14 (which requires C++20 ATen headers):
+#   sed -i 's/-std=c++17/-std=c++20/g' setup.py
+# Optional: set TORCH_CUDA_ARCH_LIST (e.g. "8.9" for 4090, "12.0" for 5090, "9.0" for H100/H200)
+EXT_PARALLEL=4 MAX_JOBS=8 pip install . --no-build-isolation && cd ..
 ```
 
 </details>

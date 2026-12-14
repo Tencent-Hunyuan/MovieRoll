@@ -167,7 +167,7 @@ the range wrong is a classic ~6 dB error.
 **Kernel and precision**:
 
 ```
---attention-backend auto      # auto | fa3 | fa2 | sdpa | sage (auto probes FA3 -> FA2 -> PyTorch SDPA; sage: ~1.4x, not bit-equal)
+--attention-backend auto      # auto | fa3 | fa2 | sdpa | sage (auto: FA3->FA2->SDPA; sage: ~1.4-1.5x on Hopper & consumer GPUs via thu-ml/SageAttention@eed55af, not bit-equal)
 --precision bf16              # bf16 | fp16; autocast dtype of the transformer forward
 --master-weight-type          # fp32 | bf16; default bf16 without FSDP, fp32 with it
 --vae-precision fp16

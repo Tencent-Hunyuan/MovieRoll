@@ -1,0 +1,69 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "movieroll"
+version = "0.1.0"
+description = "MovieRoll: A Systematic Framework for Long-Form Video Generation with Single- and Multi-Event Control (T2V & I2V)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "Tencent Hunyuan Community License; see LICENSE and NOTICE"}
+dependencies = [
+    "torch>=2.6.0",
+    "torchvision>=0.21.0",
+    "diffusers==0.35.0",
+    "transformers[accelerate,tiktoken]==4.57.1",
+    "huggingface_hub[cli]==0.34.0",
+    "safetensors>=0.5.3",
+    "einops>=0.8.0",
+    "omegaconf>=2.3.0",
+    "numpy>=1.26.4",
+    "pillow>=10.0.0",
+    "imageio>=2.37.0",
+    "imageio-ffmpeg>=0.6.0",
+    "loguru>=0.7.3",
+    "tqdm>=4.67.1",
+    "psutil",
+    "packaging",
+]
+
+[project.optional-dependencies]
+# Training & distillation extras (SFT stages 1-2, ODE stage 3, CuLT-DMD stage 4)
+train = [
+    "wandb>=0.18.0",
+    "webcolors<24",
+    "modelscope",
+]
+# Build helper for compiling CUDA extensions (FlashAttention / SageAttention)
+build = [
+    "ninja",
+    "setuptools>=68",
+    "wheel",
+]
+# Optional attention kernels (install with `--no-build-isolation` after PyTorch + CUDA toolkit):
+#   pip install -e ".[fa2]" --no-build-isolation
+fa2 = [
+    "flash-attn",
+]
+#   pip install -e ".[sage]" --no-build-isolation
+# Note: on PyTorch >= 2.14 (C++20 ATen headers), see README for building SageAttention from source.
+sage = [
+    "sageattention @ git+https://github.com/thu-ml/SageAttention.git@eed55af",
+]
+all = [
+    "movieroll[train,build]",
+]
+
+[project.urls]
+Homepage = "https://tencent-hunyuan.github.io/MovieRoll/"
+Repository = "https://github.com/Tencent-Hunyuan/MovieRoll"
+Paper = "https://arxiv.org/abs/2611.21339"
+Models = "https://huggingface.co/yunyangge/MovieRoll"
+
+[tool.setuptools.packages.find]
+include = ["movieroll*"]
+exclude = ["sglang_movieroll*", "vllm_omni_movieroll*", "agent*", "docs*", "example*", "assets*"]
+
+[tool.setuptools.package-data]
+movieroll = ["configs/**/*.yaml", "configs/**/*.json", "scripts/**/*.sh"]

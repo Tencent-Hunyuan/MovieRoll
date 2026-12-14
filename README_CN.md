@@ -97,7 +97,8 @@ MovieRoll 是一个从 Base 到少步数 Distilled 模型的长视频生成框�
 ```bash
 git clone --single-branch https://github.com/Tencent-Hunyuan/MovieRoll.git && cd MovieRoll
 conda create -n movieroll python=3.12 -y && conda activate movieroll
-pip install -r requirements.txt
+pip install -e .                              # 核心推理与训练依赖（也可使用 pip install -r requirements.txt）
+# pip install -e ".[train]"                   # 可选：训练日志与辅助依赖（wandb、webcolors、modelscope）
 
 # 消费级显卡可选：注意力后端会自动按 FA3 -> FA2 -> PyTorch SDPA 回退。
 # 如需更高推理速度，可按需安装 FlashAttention-2（Ampere / Ada / Blackwell）或 FlashAttention-3（Hopper / sm90）：
@@ -107,14 +108,23 @@ cd flash-attention/hopper && pip install . --no-build-isolation && cd ../..  # F
 ```
 
 <details>
-<summary>⚡ 可选：SageAttention</summary>
+<summary>⚡ 可选：SageAttention 2（支持 Hopper 与 RTX 30/40/50 系消费级显卡）</summary>
 
-SageAttention 能让采样快约 1.4 倍。请安装下面这个 commit（`v2.2.0` 版本有 kernel bug），然后在推理命令里加上
-`--attention-backend sage`。生成的视频和默认的 FlashAttention-3 非常接近，但不是逐位一致。
+SageAttention 可将 DiT 采样速度提升约 **1.4×–1.5×**（已在 Hopper `sm90` 与单卡 RTX 5090 `sm120` 配合 `--vram-mode auto` 实测通过：81 帧 DiT 去噪从 33 s 降至 23 s）。请安装已验证的 commit **`eed55af`**（修复了 `v2.2.0` tag 的 Hopper kernel bug，并包含 CUDA stream / device guard / int64 偏移 / Blackwell 修复），推理时加上 `--attention-backend sage` 即可。输出画面与默认 FA3/SDPA 非常接近，但非逐位一致。
+
+各架构最低 CUDA Toolkit 要求：Ampere（`8.0`/`8.6`，RTX 3090）≥ 12.0 · Hopper（`9.0`，H100/H200）≥ 12.3 · Ada（`8.9`，RTX 4090/4070 Ti）≥ 12.4 · Blackwell（`12.0`，RTX 5090/5080/5070 Ti）≥ 12.8。
 
 ```bash
+# PyTorch <= 2.13 可直接安装：
+pip install -e ".[sage]" --no-build-isolation
+
+# 或从源码编译（指定架构或 PyTorch >= 2.14 时推荐）：
 git clone https://github.com/thu-ml/SageAttention.git && cd SageAttention
-git checkout d1a57a5 && pip install . --no-build-isolation && cd ..
+git checkout eed55af
+# 若使用 PyTorch >= 2.14（ATen 头文件要求 C++20）：
+#   sed -i 's/-std=c++17/-std=c++20/g' setup.py
+# 可选：指定显卡架构加速编译（4090 填 "8.9"，5090 填 "12.0"，H100/H200 填 "9.0"）
+EXT_PARALLEL=4 MAX_JOBS=8 pip install . --no-build-isolation && cd ..
 ```
 
 </details>
