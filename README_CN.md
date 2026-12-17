@@ -17,6 +17,7 @@
 [![arXiv](https://img.shields.io/badge/arXiv-2611.21339-b31b1b?logo=arxiv)](https://arxiv.org/abs/2611.21339)
 [![Project Page](https://img.shields.io/badge/Page-Project_Page-2ea44f)](https://tencent-hunyuan.github.io/MovieRoll/)
 [![Models](https://img.shields.io/badge/%F0%9F%A4%97_Models-Hugging_Face-yellow)](https://huggingface.co/yunyangge/MovieRoll)
+[![ModelScope](https://img.shields.io/badge/ModelScope-Models-624aff)](https://modelscope.cn/models/beihai123/MovieRoll)
 [![SGLang](https://img.shields.io/badge/Backend-SGLang_Diffusion-orange)](./sglang_movieroll/README_CN.md)
 [![vLLM-Omni](https://img.shields.io/badge/Backend-vLLM--Omni-blue)](./vllm_omni_movieroll/README_CN.md)
 [![License](https://img.shields.io/badge/License-Tencent_Hunyuan_Community-green)](./LICENSE)
@@ -65,9 +66,9 @@ MovieRoll 是一个从 Base 到少步数 Distilled 模型的长视频生成框�
 
 | 模型 | 支持任务 | 分辨率（高 × 宽） | 去噪步数 | 引导方式 | 下载 |
 |---|---|---|---|---|---|
-| MovieRoll-Base | T2V（文生视频）、I2V（图生视频） | 480p（任意宽高比） | 50 | AnnealCFG | [base](https://huggingface.co/yunyangge/MovieRoll/tree/main/base) |
-| MovieRoll-Distilled（T2V） | T2V（文生视频） | 480 × 864 / 864 × 480 | 5 | 不使用 CFG | [distilled/t2v](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/t2v) |
-| MovieRoll-Distilled（I2V） | I2V（图生视频） | 480 × 864 / 864 × 480 | 5 | 不使用 CFG | [distilled/i2v](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/i2v) |
+| MovieRoll-Base | T2V（文生视频）、I2V（图生视频） | 480p（任意宽高比） | 50 | AnnealCFG | [base (HF)](https://huggingface.co/yunyangge/MovieRoll/tree/main/base) · [ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
+| MovieRoll-Distilled（T2V） | T2V（文生视频） | 480 × 864 / 864 × 480 | 5 | 不使用 CFG | [distilled/t2v (HF)](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/t2v) · [ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
+| MovieRoll-Distilled（I2V） | I2V（图生视频） | 480 × 864 / 864 × 480 | 5 | 不使用 CFG | [distilled/i2v (HF)](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/i2v) · [ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
 
 <a id="setup"></a>
 
@@ -131,13 +132,16 @@ EXT_PARALLEL=4 MAX_JOBS=8 pip install . --no-build-isolation && cd ..
 
 ### 🧱 下载权重
 
-MovieRoll 权重位于 [yunyangge/MovieRoll](https://huggingface.co/yunyangge/MovieRoll)。请先同意仓库的访问条款，并通过 `hf auth login` 登录后下载 gated 权重。
+MovieRoll 权重同时托管于 Hugging Face（[yunyangge/MovieRoll](https://huggingface.co/yunyangge/MovieRoll)）与魔搭社区 ModelScope（[beihai123/MovieRoll](https://modelscope.cn/models/beihai123/MovieRoll)）。从 Hugging Face 下载前请先同意仓库的访问条款，并通过 `hf auth login` 登录。
 
 **1. 下载一个 MovieRoll 模型。** 将 `MODEL` 设为 `base`、`distilled/t2v` 或 `distilled/i2v`：
 
 ```bash
 MODEL=distilled/t2v
+# 从 Hugging Face 下载
 hf download yunyangge/MovieRoll --include "$MODEL/*" --local-dir ./ckpts/movieroll
+# 或从 ModelScope（魔搭社区）下载
+modelscope download --model beihai123/MovieRoll --include "$MODEL/*" --local_dir ./ckpts/movieroll
 ```
 
 **2. 下载共用的 VAE 和文本编码器。** 三个模型的推理都需要这些组件：

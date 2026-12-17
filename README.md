@@ -17,6 +17,7 @@
 [![arXiv](https://img.shields.io/badge/arXiv-2611.21339-b31b1b?logo=arxiv)](https://arxiv.org/abs/2611.21339)
 [![Project Page](https://img.shields.io/badge/Page-Project_Page-2ea44f)](https://tencent-hunyuan.github.io/MovieRoll/)
 [![Models](https://img.shields.io/badge/%F0%9F%A4%97_Models-Hugging_Face-yellow)](https://huggingface.co/yunyangge/MovieRoll)
+[![ModelScope](https://img.shields.io/badge/ModelScope-Models-624aff)](https://modelscope.cn/models/beihai123/MovieRoll)
 [![SGLang](https://img.shields.io/badge/Backend-SGLang_Diffusion-orange)](./sglang_movieroll/README.md)
 [![vLLM-Omni](https://img.shields.io/badge/Backend-vLLM--Omni-blue)](./vllm_omni_movieroll/README.md)
 [![License](https://img.shields.io/badge/License-Tencent_Hunyuan_Community-green)](./LICENSE)
@@ -65,9 +66,9 @@ MovieRoll is a systematic framework for rolling out long-form videos, from a sup
 
 | Model | Supported tasks | Resolution (H × W) | Denoising steps | Guidance | Download |
 |---|---|---|---|---|---|
-| MovieRoll-Base | T2V (text-to-video), I2V (image-to-video) | 480p (arbitrary aspect ratios) | 50 | AnnealCFG | [base](https://huggingface.co/yunyangge/MovieRoll/tree/main/base) |
-| MovieRoll-Distilled (T2V) | T2V (text-to-video) | 480 × 864 / 864 × 480 | 5 | No CFG | [distilled/t2v](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/t2v) |
-| MovieRoll-Distilled (I2V) | I2V (image-to-video) | 480 × 864 / 864 × 480 | 5 | No CFG | [distilled/i2v](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/i2v) |
+| MovieRoll-Base | T2V (text-to-video), I2V (image-to-video) | 480p (arbitrary aspect ratios) | 50 | AnnealCFG | [base (HF)](https://huggingface.co/yunyangge/MovieRoll/tree/main/base) · [ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
+| MovieRoll-Distilled (T2V) | T2V (text-to-video) | 480 × 864 / 864 × 480 | 5 | No CFG | [distilled/t2v (HF)](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/t2v) · [ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
+| MovieRoll-Distilled (I2V) | I2V (image-to-video) | 480 × 864 / 864 × 480 | 5 | No CFG | [distilled/i2v (HF)](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/i2v) · [ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
 
 <a id="setup"></a>
 
@@ -134,13 +135,16 @@ EXT_PARALLEL=4 MAX_JOBS=8 pip install . --no-build-isolation && cd ..
 
 ### 🧱 Download Checkpoints
 
-The MovieRoll weights are hosted at [yunyangge/MovieRoll](https://huggingface.co/yunyangge/MovieRoll). Accept the repository's access conditions and authenticate with `hf auth login` before downloading gated weights.
+The MovieRoll weights are hosted on Hugging Face ([yunyangge/MovieRoll](https://huggingface.co/yunyangge/MovieRoll)) and ModelScope ([beihai123/MovieRoll](https://modelscope.cn/models/beihai123/MovieRoll)). For Hugging Face, accept the repository's access conditions and authenticate with `hf auth login` before downloading gated weights.
 
 **1. Download one MovieRoll checkpoint.** Set `MODEL` to `base`, `distilled/t2v`, or `distilled/i2v`:
 
 ```bash
 MODEL=distilled/t2v
+# From Hugging Face
 hf download yunyangge/MovieRoll --include "$MODEL/*" --local-dir ./ckpts/movieroll
+# Or from ModelScope
+modelscope download --model beihai123/MovieRoll --include "$MODEL/*" --local_dir ./ckpts/movieroll
 ```
 
 **2. Download the shared VAE and text encoders.** These are required for inference with any of the three checkpoints:
