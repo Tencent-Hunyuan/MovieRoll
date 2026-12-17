@@ -66,9 +66,9 @@ MovieRoll is a systematic framework for rolling out long-form videos, from a sup
 
 | Model | Supported tasks | Resolution (H × W) | Denoising steps | Guidance | Download |
 |---|---|---|---|---|---|
-| MovieRoll-Base | T2V (text-to-video), I2V (image-to-video) | 480p (arbitrary aspect ratios) | 50 | AnnealCFG | [base (HF)](https://huggingface.co/yunyangge/MovieRoll/tree/main/base) · [ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
-| MovieRoll-Distilled (T2V) | T2V (text-to-video) | 480 × 864 / 864 × 480 | 5 | No CFG | [distilled/t2v (HF)](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/t2v) · [ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
-| MovieRoll-Distilled (I2V) | I2V (image-to-video) | 480 × 864 / 864 × 480 | 5 | No CFG | [distilled/i2v (HF)](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/i2v) · [ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
+| MovieRoll-Base | T2V (text-to-video), I2V (image-to-video) | 480p (arbitrary aspect ratios) | 50 | AnnealCFG | [HuggingFace](https://huggingface.co/yunyangge/MovieRoll/tree/main/base)/[ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
+| MovieRoll-Distilled (T2V) | T2V (text-to-video) | 480 × 864 / 864 × 480 | 5 | No CFG | [HuggingFace](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/t2v)/[ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
+| MovieRoll-Distilled (I2V) | I2V (image-to-video) | 480 × 864 / 864 × 480 | 5 | No CFG | [HuggingFace](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/i2v)/[ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
 
 <a id="setup"></a>
 

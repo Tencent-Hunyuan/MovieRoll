@@ -66,9 +66,9 @@ MovieRoll 是一个从 Base 到少步数 Distilled 模型的长视频生成框�
 
 | 模型 | 支持任务 | 分辨率（高 × 宽） | 去噪步数 | 引导方式 | 下载 |
 |---|---|---|---|---|---|
-| MovieRoll-Base | T2V（文生视频）、I2V（图生视频） | 480p（任意宽高比） | 50 | AnnealCFG | [base (HF)](https://huggingface.co/yunyangge/MovieRoll/tree/main/base) · [ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
-| MovieRoll-Distilled（T2V） | T2V（文生视频） | 480 × 864 / 864 × 480 | 5 | 不使用 CFG | [distilled/t2v (HF)](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/t2v) · [ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
-| MovieRoll-Distilled（I2V） | I2V（图生视频） | 480 × 864 / 864 × 480 | 5 | 不使用 CFG | [distilled/i2v (HF)](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/i2v) · [ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
+| MovieRoll-Base | T2V（文生视频）、I2V（图生视频） | 480p（任意宽高比） | 50 | AnnealCFG | [HuggingFace](https://huggingface.co/yunyangge/MovieRoll/tree/main/base)/[ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
+| MovieRoll-Distilled（T2V） | T2V（文生视频） | 480 × 864 / 864 × 480 | 5 | 不使用 CFG | [HuggingFace](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/t2v)/[ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
+| MovieRoll-Distilled（I2V） | I2V（图生视频） | 480 × 864 / 864 × 480 | 5 | 不使用 CFG | [HuggingFace](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/i2v)/[ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
 
 <a id="setup"></a>
 
