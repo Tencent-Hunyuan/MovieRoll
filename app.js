@@ -89,7 +89,8 @@ const icons={document:'<svg viewBox="0 0 24 24"><path d="M6 2h8l4 4v16H6zM14 2v5
 Object.assign(icons,{
  arxiv:'<img class="arxiv-mark" src="assets/logos/resource-arxiv.svg" alt="">',
  github:'<img src="assets/logos/resource-github.svg" alt="">',
- huggingface:'<img src="assets/logos/resource-huggingface.svg" alt="">'
+ huggingface:'<img src="assets/logos/resource-huggingface.svg" alt="">',
+ modelscope:'<img src="assets/logos/resource-modelscope.svg" alt="">'
 });
 function renderResources(){
   data.resources.forEach(r=>{const card=el(r.href?'a':'div',`resource-card${!r.href?' unavailable':''}`);if(r.href){card.href=r.href;if(!r.href.startsWith('#')){card.target='_blank';card.rel='noopener';}}else card.setAttribute('aria-label',`${r.label}: ${r.detail}`);const icon=el('span','resource-icon');icon.setAttribute('aria-hidden','true');icon.innerHTML=icons[r.icon]||'';const text=el('span');text.append(el('span','resource-label',r.label),el('span','resource-detail',r.detail));card.append(icon,text);$('#resource-cards').append(card);});

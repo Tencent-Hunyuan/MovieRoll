@@ -4719,9 +4719,15 @@
       "detail": "View the code"
     },
     {
-      "label": "Model",
+      "label": "Hugging Face",
       "icon": "huggingface",
       "href": "https://huggingface.co/yunyangge/MovieRoll",
+      "detail": "Get the models"
+    },
+    {
+      "label": "ModelScope",
+      "icon": "modelscope",
+      "href": "https://modelscope.cn/models/beihai123/MovieRoll",
       "detail": "Get the models"
     }
   ],
