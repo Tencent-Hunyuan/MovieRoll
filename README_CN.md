@@ -15,12 +15,15 @@
 </p>
 
 [![arXiv](https://img.shields.io/badge/arXiv-2611.21339-b31b1b?logo=arxiv)](https://arxiv.org/abs/2611.21339)
+[![HF Paper](https://img.shields.io/badge/%F0%9F%A4%97_Paper-Hugging_Face-red)](https://huggingface.co/papers/2611.21339)
 [![Project Page](https://img.shields.io/badge/Page-Project_Page-2ea44f)](https://tencent-hunyuan.github.io/MovieRoll/)
 [![Models](https://img.shields.io/badge/%F0%9F%A4%97_Models-Hugging_Face-yellow)](https://huggingface.co/yunyangge/MovieRoll)
-[![ModelScope](https://img.shields.io/badge/ModelScope-Models-624aff)](https://modelscope.cn/models/beihai123/MovieRoll)
+[![ModelScope](https://img.shields.io/badge/ModelScope-Models-624aff)](https://modelscope.cn/models/beihai123/MovieRoll)<br>
 [![SGLang](https://img.shields.io/badge/Backend-SGLang_Diffusion-orange)](./sglang_movieroll/README_CN.md)
 [![vLLM-Omni](https://img.shields.io/badge/Backend-vLLM--Omni-blue)](./vllm_omni_movieroll/README_CN.md)
+[![Agent Guide](https://img.shields.io/badge/Agent-Guide-8A2BE2)](./agent/README.md)
 [![License](https://img.shields.io/badge/License-Tencent_Hunyuan_Community-green)](./LICENSE)
+[![GitHub Stars](https://img.shields.io/github/stars/Tencent-Hunyuan/MovieRoll?style=flat&logo=github)](https://github.com/Tencent-Hunyuan/MovieRoll/stargazers)
 
 </div>
 
