@@ -24,6 +24,7 @@ relative to the CSV's directory; an empty cell means text-to-video.
 
 import csv
 import os
+from collections import Counter
 from dataclasses import dataclass
 
 _UNSAFE_INDEX = ("", ".", "..")
@@ -65,6 +66,11 @@ def _check_header(pmt_path, names, event_cols, has_global=False, has_input_image
         read_cols.extend(["global_content_prompt", "global_quality_prompt"])
     if has_input_image:
         read_cols.append("input_image")
+    # DictReader keeps only the last cell for a repeated name. Ignore unused metadata.
+    consumed = set(read_cols)
+    duplicates = [name for name, count in Counter(names).items() if count > 1 and name in consumed]
+    if duplicates:
+        _reject(pmt_path, line, f"the header repeats column(s) {duplicates}")
     return read_cols
 
 

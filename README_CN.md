@@ -301,6 +301,7 @@ python generate_movieroll.py \
 ```
 
 base 与 distilled 模型的单事件、多事件 `--prompt-csv` 示例文件见 [`example/`](./example)。
+解析器使用的每个列名只能出现一次。例如，两个事件应使用 `event_1,event_2`。如果表头中有两个 `event_1`，程序会在第 1 行报错。
 
 <a id="prompt-rewriting"></a>
 
