@@ -103,13 +103,25 @@ FOLDER_FIXED = {
     "prompt_template_video": "li-dit-encode-video-json",
 }
 
-# what a model directory or a deploy YAML may change (``movieroll_overrides``); everything else is the checkpoint's.
-# The step count is not here: it is a request setting (``num_inference_steps``), filled in for every request.
-OVERRIDABLE = frozenset({
-    "kv_recompute_enabled", "kv_recompute_threshold", "kv_recompute_recent_k", "flow_shift", "use_cfg", "cfg_min",
-    "cfg_max", "context_noise_enabled", "inference_context_noise", "denoising_step_list", "timestep_shift",
-    "context_noise", "vae_stream_decode_max_chunk_size",
+# what a model directory or a deploy YAML may change (``movieroll_overrides``), per chain; everything else is the
+# checkpoint's. The step count is not here: it is a request setting (``num_inference_steps``), filled in for every
+# request. A key the other chain owns is refused instead of stored and never read.
+_COMMON_OVERRIDABLE = frozenset({
+    "kv_recompute_enabled", "kv_recompute_threshold", "kv_recompute_recent_k", "vae_stream_decode_max_chunk_size",
 })
+_CHAIN_OVERRIDABLE = {
+    "base": frozenset({
+        "flow_shift", "use_cfg", "cfg_min", "cfg_max", "context_noise_enabled", "inference_context_noise",
+    }),
+    "distilled": frozenset({"denoising_step_list", "timestep_shift", "context_noise"}),
+}
+OVERRIDABLE = _COMMON_OVERRIDABLE | _CHAIN_OVERRIDABLE["base"] | _CHAIN_OVERRIDABLE["distilled"]
+
+
+def overridable_for(sampling_mode: str) -> frozenset[str]:
+    """The keys ``sampling_mode``'s pipeline reads from ``movieroll_overrides``."""
+    return _COMMON_OVERRIDABLE | _CHAIN_OVERRIDABLE[sampling_mode]
+
 
 
 def get_profile(sampling_mode: str) -> dict:
@@ -153,14 +165,22 @@ class MovieRollSettings:
         return float(p["inference_context_noise"]) if p["context_noise_enabled"] else 0.0
 
 
-def _apply_overrides(profile: dict, overrides: Optional[Mapping[str, Any]], source: str) -> None:
+def _apply_overrides(profile: dict, overrides: Optional[Mapping[str, Any]], source: str, sampling_mode: str) -> None:
     if not overrides:
         return
     if not isinstance(overrides, Mapping):
         raise ValueError(f"{source} must be a mapping, got {type(overrides).__name__}")
-    unknown = set(overrides) - OVERRIDABLE
+    allowed = overridable_for(sampling_mode)
+    unknown = sorted(set(overrides) - allowed)
     if unknown:
-        raise ValueError(f"{source}: unknown MovieRoll overrides {sorted(unknown)}; allowed: {sorted(OVERRIDABLE)}")
+        other_chain = sorted(key for key in unknown if key in OVERRIDABLE)
+        not_keys = sorted(set(unknown) - set(other_chain))
+        parts = []
+        if other_chain:
+            parts.append(f"{other_chain} belong to the other chain")
+        if not_keys:
+            parts.append(f"{not_keys} are not overridable")
+        raise ValueError(f"{source}: {'; '.join(parts)}; the {sampling_mode} chain reads {sorted(allowed)}")
     profile.update(overrides)
 
 
@@ -179,11 +199,8 @@ def load_settings(model_index: Mapping[str, Any], model_config: Optional[Mapping
             "rebuild the directory with examples/offline_inference/movieroll/download_movieroll.py"
         )
     profile = get_profile(mode)
-    _apply_overrides(profile, model_index.get("movieroll_overrides"), "model_index.json movieroll_overrides")
-    _apply_overrides(profile, (model_config or {}).get("movieroll_overrides"), "model_config.movieroll_overrides")
-    if mode == "distilled" and "use_cfg" in profile:
-        raise ValueError("use_cfg is a base-chain setting; the distilled chain has no classifier-free guidance (it is "
-                         "distilled into the weights)")
+    _apply_overrides(profile, model_index.get("movieroll_overrides"), "model_index.json movieroll_overrides", mode)
+    _apply_overrides(profile, (model_config or {}).get("movieroll_overrides"), "model_config.movieroll_overrides", mode)
     if not isinstance(profile.get("use_cfg", False), bool):
         raise ValueError(f"use_cfg must be true or false, got {profile['use_cfg']!r}")
     if mode == "distilled" and len(profile["denoising_step_list"]) != int(profile["window_size"]):
@@ -216,12 +233,12 @@ def read_model_folder(folder: str) -> tuple[str, dict]:
     if unknown:
         raise ValueError(f"{config_path}: unknown keys {unknown}")
     overrides = {key: value for key, value in config.items() if key != "sampling_mode" and value != released[key]}
-    fixed = sorted(set(overrides) - OVERRIDABLE)
+    fixed = sorted(set(overrides) - overridable_for(mode))
     if fixed:
         hint = "; the step count is sent with each request instead" if "num_inference_steps" in fixed else ""
         raise ValueError(
             f"{config_path}: {fixed} differ from the released {mode} chain, and this package runs that chain's "
-            f"values for them; only {sorted(OVERRIDABLE)} can differ{hint}"
+            f"values for them; only {sorted(overridable_for(mode))} can differ{hint}"
         )
     load_settings({"sampling_mode": mode, "movieroll_overrides": overrides})   # the same checks as at load time
     return mode, overrides
