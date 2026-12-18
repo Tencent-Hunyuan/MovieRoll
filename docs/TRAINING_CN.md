@@ -105,7 +105,7 @@ fsdp_sharding_strategy: hybrid              # 只有一个分片组时（如不�
 fsdp_sub_world_size: 8                      # 每个 FSDP 分片组的卡数；必须整除总卡数（发布的训练用 16）
 learning_rate: 2.0e-5                       # ② 为 1.0e-5
 max_train_steps: 1000000
-checkpointing_steps: 2000
+checkpointing_steps: 2000                   # 每 2000 次更新保存一次，最后一次更新也会保存
 streaming_chunk_size: 4                     # 每个 chunk 的 latent 帧数
 streaming_window_size: 5                    # 每个滚动窗口的 chunk 数
 streaming_t2v_prob: 0.8                     # 文生视频样本的比例，其余样本训练图生视频
