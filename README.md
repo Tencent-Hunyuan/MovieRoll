@@ -304,6 +304,7 @@ Common inference options are listed below. `--model` (or `--dit-weight`) is requ
 ```
 
 Example `--prompt-csv` files, single- and multi-event, for the base and distilled models, are in [`example/`](./example).
+Each column used by the reader must appear only once. For example, use `event_1,event_2` for two events. A repeated `event_1` is rejected on line 1.
 
 <a id="prompt-rewriting"></a>
 
