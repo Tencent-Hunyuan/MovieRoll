@@ -111,7 +111,7 @@ from movieroll.commons.parallel_states import (
     initialize_sequence_parallel_state_v2,
     nccl_info,
 )
-from movieroll.utils.prompt_csv import read_prompt_csv
+from movieroll.utils.prompt_csv import check_unique_samples, csv_output_names, read_prompt_csv
 from movieroll.utils.torch_utils import PRECISION_TO_TYPE
 
 gc.set_threshold(7000, 100, 100)
@@ -164,7 +164,10 @@ def parse_args(argv=None):
              "never in a prompt-column CSV. Every row of one run must have the same number of events, and either "
              "every row has an input image or none does, or the run is refused before the weights load: each event "
              "is one text encode and each input image one extra transformer forward, collectives over all ranks. "
-             "Rows are padded cyclically to keep equal counts across DP ranks; padded rows do not write outputs."
+             "Rows are padded cyclically to keep equal counts across DP ranks; padded rows do not write outputs. "
+             "Samples are written to samples/<csv dir>/<csv name>/<index>.mp4; two CSVs whose parent directory "
+             "names collide get distinct folders, and two rows that would still share an output file are "
+             "refused before the weights load."
     )
     parser.add_argument(
         '--input-image', type=str, default=None,
@@ -599,6 +602,9 @@ def _load_prompt_inputs(args, logger, dp_degree, dp_rank):
                     f"input image={args.input_image}")
         return (False, prompts, seeds_list, indexs, csv_file_names, event_prompts_list, input_images, 1)
 
+    # resolved over the whole --prompt-csv list: two CSVs whose parent directory names match would otherwise
+    # share an output folder and overwrite each other
+    output_names = csv_output_names(args.prompt_csv)
     for pmt_path in args.prompt_csv:
         table = read_prompt_csv(pmt_path)
         logger.info(f"CSV loaded: {pmt_path} ({len(table.prompts)} samples, "
@@ -608,9 +614,11 @@ def _load_prompt_inputs(args, logger, dp_degree, dp_rank):
         prompts = prompts + table.prompts
         seeds_list = seeds_list + table.seeds
         indexs = indexs + table.indexs
-        csv_file_names = csv_file_names + table.csv_names
+        csv_file_names = csv_file_names + [output_names[pmt_path]] * len(table.prompts)
         event_prompts_list = event_prompts_list + table.event_prompts
         input_images = input_images + table.input_images
+
+    check_unique_samples(csv_file_names, indexs)
 
     event_counts = sorted({len(events) for events in event_prompts_list})
     if len(event_counts) > 1:
