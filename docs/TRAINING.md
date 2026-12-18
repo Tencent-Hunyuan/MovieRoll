@@ -109,7 +109,7 @@ fsdp_sharding_strategy: hybrid              # full for a single shard group, e.g
 fsdp_sub_world_size: 8                      # GPUs per FSDP shard group; must divide the GPU count (16 in the released runs)
 learning_rate: 2.0e-5                       # 1.0e-5 in ②
 max_train_steps: 1000000
-checkpointing_steps: 2000
+checkpointing_steps: 2000                   # save every 2000 updates and on the final update
 streaming_chunk_size: 4                     # latent frames per chunk
 streaming_window_size: 5                    # chunks per rolling window
 streaming_t2v_prob: 0.8                     # share of text-to-video samples; the rest train image-to-video

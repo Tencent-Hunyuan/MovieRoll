@@ -1607,15 +1607,18 @@ def main(cfg: SFTConfig):
 
                     tb_writer.add_scalar(f"Data/{_DATA_KEY}_tokens_total", scalar_states.consumed_tokens_total[_DATA_KEY], scalar_states.update_steps)
 
-            # The is_update_step guard is required: update_steps is the same for all grad_accum micro-batches
-            # of a cycle, so without it one update step would save grad_accum checkpoints.
-            if is_update_step and scalar_states.update_steps % cfg.checkpointing_steps == 0 and scalar_states.update_steps > 0:
+            reached_max_steps = _reached_max_train_steps(scalar_states.update_steps, cfg.max_train_steps)
+            # Micro-batches share an update number. Save only on the update itself, including
+            # the final one even if it falls between regular checkpoints.
+            if is_update_step and scalar_states.update_steps > 0 and (
+                scalar_states.update_steps % cfg.checkpointing_steps == 0 or reached_max_steps
+            ):
                 logger.info(f"--> save checkpoint at step {scalar_states.update_steps}, {cfg.output_dir}")
                 save_checkpoint_without_optim(model, rank, cfg.output_dir, scalar_states, ema_model=ema_model)
                 dist.barrier(device_ids=[int(os.environ["LOCAL_RANK"])])
 
             # The only way out of the loop, checked after any checkpoint due at this step was written.
-            if _reached_max_train_steps(scalar_states.update_steps, cfg.max_train_steps):
+            if reached_max_steps:
                 logger.info(f"Reached max_train_steps={cfg.max_train_steps}; stopping.")
                 if get_sequence_parallel_state():
                     destroy_sequence_parallel_group()
