@@ -37,6 +37,7 @@ from tqdm import tqdm
 
 from movieroll.commons.offload import auto_offload_model
 from movieroll.commons.streaming_config import RollingStageType
+from movieroll.models.transformers.modules.attention_backends import EVENT_TRANSITION_DENSE_WINDOWS
 from movieroll.models.transformers.modules.context_noise import apply_context_noise
 from movieroll.models.transformers.modules.chunking import check_and_get_chunk_sizes
 from movieroll.models.transformers.modules.rolling_queue import RollingQueue
@@ -947,6 +948,7 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
             self._active_rollout_progress_bar = outer_pbar
 
             active_event_idx = None
+            dense_until = 0
             for round_idx in range(total_rounds):
                 is_prefill = round_idx < window_size
                 rolling_stage = RollingStageType.PREFILL if is_prefill else RollingStageType.DECODE
@@ -1048,6 +1050,8 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
                 cleanest_chunk_idx = min(state.num_decoded_chunks, num_chunks - 1)
                 cur_event_idx = context.event_index_by_chunk[cleanest_chunk_idx]
                 if cur_event_idx != active_event_idx:
+                    if active_event_idx is not None and mode is RollingMode.SAMPLING:
+                        dense_until = round_idx + EVENT_TRANSITION_DENSE_WINDOWS
                     round_event_cond = context.event_conditions[cur_event_idx]
                     if precomputed_event_conds is not None:
                         round_event_cond = send_to_device(round_event_cond, device)
@@ -1075,6 +1079,7 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
                     autocast_enabled=autocast_enabled,
                     should_grad=should_grad,
                     compute_predicted_clean_window=is_selected_round,
+                    event_transition=round_idx < dense_until,
                 )
 
                 if is_selected_round and predicted_clean_window is not None:
@@ -1230,6 +1235,7 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
         autocast_enabled: bool,
         should_grad: bool,
         compute_x0: bool,
+        event_transition: bool = False,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         prompt_embeds, prompt_mask, prompt_embeds_2, extra_kwargs = event_cond
         grad_context = torch.enable_grad() if should_grad else torch.no_grad()
@@ -1262,6 +1268,7 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
                     cond_chunk_sizes=[],
                     noisy_chunk_sizes=[latents.shape[2]],
                     current_frame_index=kv_frame_position,
+                    event_transition=event_transition,
                     training=False,
                 )[0]
 
@@ -1297,6 +1304,7 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
         autocast_enabled: bool,
         should_grad: bool,
         compute_predicted_clean_window: bool,
+        event_transition: bool = False,
     ) -> Optional[torch.Tensor]:
         """Advance one window in the inference attention regime."""
         predicted_clean_window: Optional[torch.Tensor] = None
@@ -1317,6 +1325,7 @@ class MovieRollDMDPipeline(MovieRollStreamingPipeline):
                 autocast_enabled=autocast_enabled,
                 should_grad=should_grad,
                 compute_x0=compute_predicted_clean_window and is_last_step,
+                event_transition=event_transition,
             )
             if predicted_x0 is not None:
                 predicted_clean_window = predicted_x0

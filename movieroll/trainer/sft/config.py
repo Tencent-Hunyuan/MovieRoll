@@ -554,9 +554,10 @@ def validate_sft_config(cfg):
             raise ValueError("SFT config: `sample_prompt_csv` must be a list of paths, not a single string")
 
     # ---- paths, before any weight is loaded ----
-    _require_existing(cfg["dit_weight"], "dit_weight", directory=False)
-    if not str(cfg["dit_weight"]).endswith(".safetensors"):
-        raise ValueError(f"SFT config: `dit_weight` must be a .safetensors file, got {cfg['dit_weight']!r}")
+    if not cfg.get("resume_checkpoint"):
+        _require_existing(cfg["dit_weight"], "dit_weight", directory=False)
+        if not str(cfg["dit_weight"]).endswith(".safetensors"):
+            raise ValueError(f"SFT config: `dit_weight` must be a .safetensors file, got {cfg['dit_weight']!r}")
     # A path key the YAML leaves out is checked at the `ckpts/` default the run will then use.
     vae_path = _value_or_default(cfg, "vae_path")
     _require_existing(vae_path, "vae_path", directory=True)

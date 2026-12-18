@@ -17,6 +17,7 @@ description: 在本仓库里跑 MovieRoll —— 推理(base 50 步链或 distil
 | `movieroll/scripts/launch/*.sh` | 每个训练阶段的启动脚本 |
 | `movieroll/configs/` | `sft/`、`stage2_ode.yaml`、`stage3_dmd_rolling{,_acs}.yaml`、`models/` |
 | `movieroll/scripts/encode_latents.py` | 原始片段 → SFT 训练用的预编码 latent |
+| `movieroll/scripts/quantize_int8.py` | CPU 一次性离线 INT8 W8A8 + AdaLN-128 量化（仅供推理） |
 
 推理任务前先读 `references/inference.md`,训练任务前先读 `references/training.md`。那两份里是逐字段的契约、
 必须成立的不变量和报错对照表;本文件讲的是流程。
@@ -73,11 +74,23 @@ torchrun --nproc_per_node=8 generate_movieroll.py \
   --model ckpts/movieroll/distilled/t2v --sp-size 8 \
   --prompt "..." --output-dir ./outputs
 
-# 单卡消费级显卡（>= 12 GB 显存，MovieRoll-Distilled T2V/I2V，最长支持 1 分钟）：
-# 默认 --vram-mode auto 自动匹配 16gb / 24gb / 32gb / off；加 --stream-playback 可边生成边输出可播放 MP4
+# 单卡消费级显卡（>= 8 GB 显存，MovieRoll-Distilled T2V/I2V，最长支持 1 分钟）：
+# 默认 --vram-mode auto 自动匹配 8gb / 12gb / 16gb / 24gb / 32gb / off；
+# BF16 开箱即用（推荐 16–32 GB 卡）；--stream-playback 需要至少 12 GB 显存
 python generate_movieroll.py \
   --model ckpts/movieroll/distilled/t2v --sp-size 1 \
   --prompt "..." --output-dir ./outputs
+
+# 极速 / 8 GB 消费级显卡路径（可直接从 HF/ModelScope 下载预量化 distilled/{t2v,i2v}-int8，或在 CPU 离线转换一次）：
+python -m movieroll.scripts.quantize_int8 \
+  --input ckpts/movieroll/distilled/t2v \
+  --output ckpts/movieroll/distilled/t2v-int8 --device cpu --adaln-rank 128
+
+python generate_movieroll.py \
+  --model ckpts/movieroll/distilled/t2v-int8 --sp-size 1 \
+  --prompt "..." --video-length 1441 --vram-mode auto \
+  --attention-backend sparge --sparge-mode stable --vae-conv-mode auto \
+  --output-dir ./outputs
 ```
 
 图生视频用图生视频的模型目录,再给出第一帧(`--input-image`,CSV 批量时用 `input_image` 列),细节见
@@ -123,7 +136,9 @@ CONFIG=movieroll/configs/stage3_dmd_rolling_acs.yaml bash movieroll/scripts/laun
    输出质量,而且关掉 KV recompute 迟早会超出 RoPE 网格。
 6. **不要臆造参数名或配置键。** 所有校验器都会按名字拒绝未知键。觉得缺了什么,去读 argparse 或配置 dataclass,
    不要猜名字。
-7. 本仓库不带测试。用户要"跑个测试"时,能用的手段就是校验器、`dry_run`,以及一次短的真实运行。
+7. **INT8 / AdaLN 折叠权重仅供推理。** 四个训练阶段都会通过 `validate_training_checkpoint` 直接拒绝加载此类权重;
+   启动或恢复训练必须使用标准 BF16/FP32 权重。运行环境要求 PyTorch >= 2.10、torchvision >= 0.25。
+8. 本仓库不带测试。用户要"跑个测试"时,能用的手段就是校验器、`dry_run`,以及一次短的真实运行。
 
 ## 工作循环
 

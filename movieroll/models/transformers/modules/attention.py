@@ -34,8 +34,7 @@ import torch.nn.functional as F
 from movieroll.models.transformers.modules.streaming_attention import (
     full_history_parallel_attention, chunk_inference_attention,
     sink_recent_parallel_attention,
-    block_wise_causal_attention_with_prefix,
-    single_chunk_kv_recompute_attention,
+    kv_recompute_attention,
 )
 from movieroll.models.transformers.modules.posemb_layers import apply_rotary_emb
 from movieroll.utils.communications import all_gather, all_to_all_4D
@@ -105,6 +104,7 @@ def parallel_attention(
     sink_chunks=1,
     window_has_sink=None,
     window_has_recent=None,
+    sparge=None,
 ):
     """Attention of one double-stream block, dispatched by ``attn_mode``.
 
@@ -183,11 +183,8 @@ def parallel_attention(
         kv_cache_return = (key.clone().detach(), value.clone().detach())
 
     if kv_cache is not None and len(kv_cache) == 2:
-        key_cache, value_cache = kv_cache
-        key_cache = key_cache.to(key.dtype)
-        value_cache = value_cache.to(value.dtype)
-        key = torch.cat([key_cache, key], dim=1)
-        value = torch.cat([value_cache, value], dim=1)
+        key = torch.cat([kv_cache[0].to(key, non_blocking=True), key], dim=1)
+        value = torch.cat([kv_cache[1].to(value, non_blocking=True), value], dim=1)
 
     # RoPE comes after the KV cache is concatenated: only then is the KV complete
     if freqs_cis_q is not None and freqs_cis_k is not None:
@@ -287,23 +284,10 @@ def parallel_attention(
         hidden_states = chunk_inference_attention(
             query, key, value,
             encoder_query, encoder_key, encoder_value,
-            text_mask=text_mask,
+            text_mask=text_mask, sparge=sparge,
         )
     elif attn_mode == "kv_recompute_causal":
-        # KV recompute: img-only FBCA with one block per chunk, chunk_i attends to chunks 0..i.
-        # noisy_chunk_sizes holds the per-chunk length in tokens (the first one may differ, the rest are equal).
-        if len(noisy_chunk_sizes) <= 1:
-            hidden_states = single_chunk_kv_recompute_attention(query, key, value)
-        else:
-            regular_chunk_size = noisy_chunk_sizes[-1]
-            causal_prefix_key = key[:, :-regular_chunk_size]
-            causal_prefix_value = value[:, :-regular_chunk_size]
-            hidden_states = block_wise_causal_attention_with_prefix(
-                query, key, value,
-                causal_prefix_key=causal_prefix_key,
-                causal_prefix_value=causal_prefix_value,
-                block_sizes=noisy_chunk_sizes,
-            )
+        hidden_states = kv_recompute_attention(query, key, value, noisy_chunk_sizes)
     else:
         raise NotImplementedError
 

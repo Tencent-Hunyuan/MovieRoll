@@ -21,7 +21,13 @@ video and cannot be fed one chunk at a time. This holds the same decode call but
 is what lets a chunk be decoded as soon as the rollout finalizes it.
 """
 
+from contextlib import ExitStack
+
 import torch
+
+from movieroll.commons.offload import auto_offload_model
+from movieroll.utils.streaming_video_writer import FragmentedMP4Writer
+from movieroll.utils.torch_utils import PRECISION_TO_TYPE
 
 
 class StreamingChunkDecoder:
@@ -102,3 +108,47 @@ class StreamingChunkDecoder:
     def __exit__(self, exc_type, exc, tb):
         self.close()
         return False
+
+
+class StreamPlayback:
+    """Decode and write each finalized chunk, so the file plays while the rollout continues."""
+
+    def __init__(self, args, vae, device, width, height, save_path):
+        self.path = save_path
+        self._cleanup = ExitStack()
+        self._offload = args.enable_offloading
+        self._decoder = StreamingChunkDecoder(
+            vae,
+            vae_dtype=PRECISION_TO_TYPE[str(args.vae_precision)],
+            device=device,
+            max_chunk_size=int(args.vae_stream_decode_max_chunk_size or 0),
+        )
+        self._writer = FragmentedMP4Writer(save_path, (width, height), fps=args.video_fps)
+        self.fragmented_path = self._writer.fragmented_path
+
+    @property
+    def frames_written(self):
+        return self._writer.frames_written
+
+    def on_chunk(self, chunk_index, latent_chunk):
+        if self._offload:
+            self._cleanup.enter_context(auto_offload_model(self._decoder.vae, self._decoder.device))
+            self._offload = False
+        for pixel_chunk in self._decoder.iter_decode(latent_chunk):
+            self._writer.write_chunk(pixel_chunk)
+
+    def _release_decoder(self):
+        with self._cleanup:
+            self._decoder.close()
+
+    def close(self):
+        try:
+            self._writer.close()
+        finally:
+            self._release_decoder()
+
+    def abort(self):
+        try:
+            self._release_decoder()
+        finally:
+            self._writer.abort()

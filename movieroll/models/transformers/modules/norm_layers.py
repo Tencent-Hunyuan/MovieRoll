@@ -35,16 +35,20 @@ class RMSNorm(nn.Module):
         return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
 
     def forward(self, x):
-        """Normalize over the last dim; the two paths are not bit-identical.
-
-        The fused triton kernel (CUDA only) does fp32 math and outputs `x.dtype`; the PyTorch path normalizes
-        in fp32, casts back to `x.dtype` and then multiplies by `weight`, so its output dtype follows
-        type promotion.
-        """
+        """Normalize over the last dimension, preserving BF16 inference rounding without Triton."""
         if x.is_cuda:
             from movieroll.models.transformers.modules.triton_kernels import fused_rms_norm, is_triton_enabled
             if is_triton_enabled():
                 return fused_rms_norm(x, self.weight, self.eps)
+            if (not self.training and not torch.is_grad_enabled() and x.size(-1) == 128
+                    and x.dtype == self.weight.dtype == torch.bfloat16):
+                # Match the four values per lane and the shuffle tree of the 128-wide CUDA kernel.
+                values = x.float()
+                a, b, c, d = values.square().unflatten(-1, (32, 4)).unbind(-1)
+                total = (a + c) + (b + d)
+                for half in (16, 8, 4, 2, 1):
+                    total = total[..., :half] + total[..., half:]
+                return (values * torch.rsqrt(total / 128 + self.eps) * self.weight).to(x.dtype)
         output = self._norm(x.float()).type_as(x)
         output = output * self.weight
         return output

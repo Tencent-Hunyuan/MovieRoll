@@ -65,6 +65,7 @@ from movieroll.commons.streaming_config import RollingStageType, StreamingConfig
 from movieroll.models.text_encoders import TextEncoder
 from movieroll.models.text_encoders.byT5.format_prompt import MultilingualPromptFormat
 from movieroll.models.text_encoders.glyph_text import extract_glyph_texts
+from movieroll.models.transformers.modules.attention_backends import EVENT_TRANSITION_DENSE_WINDOWS
 from movieroll.models.transformers.modules.context_noise import apply_context_noise
 from movieroll.models.transformers.modules.chunking import check_and_get_chunk_sizes
 from movieroll.models.transformers.modules.rolling_queue import RollingQueue
@@ -722,6 +723,7 @@ class MovieRollStreamingPipeline(DiffusionPipeline):
         autocast_enabled: bool,
         inner_progress_bar: tqdm,
         steps_per_window: int,
+        event_transition: bool = False,
     ) -> None:
         """Run ``steps_per_window`` denoising steps on the current queue contents."""
         prompt_embeds, prompt_mask, prompt_embeds_2, extra_kwargs = event_cond
@@ -757,6 +759,7 @@ class MovieRollStreamingPipeline(DiffusionPipeline):
                     timestep_txt=t_expand[:, :1],
                     noisy_chunk_sizes=[latents.shape[2]],
                     current_frame_index=current_frame_index,
+                    event_transition=event_transition,
                 )[0]
 
             if self.do_classifier_free_guidance:
@@ -813,6 +816,7 @@ class MovieRollStreamingPipeline(DiffusionPipeline):
         total_rounds = num_chunks + window_size
         num_decoded = 0
         prev_event_idx = -1
+        dense_until = 0
 
         for round_idx in range(total_rounds):
             is_prefill = round_idx < window_size
@@ -834,17 +838,14 @@ class MovieRollStreamingPipeline(DiffusionPipeline):
 
             cleanest_chunk_idx = min(num_decoded, num_chunks - 1)
             cur_event_idx = chunk_to_event[cleanest_chunk_idx]
-            # log actual transitions only, not the no-op first round
-            if (
-                rank == 0
-                and len(all_event_conds) > 1
-                and cur_event_idx != prev_event_idx
-            ):
-                print(
-                    f"[round {round_idx}] prompt switch -> "
-                    f"event_{cur_event_idx + 1}/{len(all_event_conds)} "
-                    f"(cleanest chunk #{cleanest_chunk_idx})"
-                )
+            if prev_event_idx >= 0 and cur_event_idx != prev_event_idx:
+                dense_until = round_idx + EVENT_TRANSITION_DENSE_WINDOWS
+                if rank == 0:
+                    print(
+                        f"[round {round_idx}] prompt switch -> "
+                        f"event_{cur_event_idx + 1}/{len(all_event_conds)} "
+                        f"(cleanest chunk #{cleanest_chunk_idx})"
+                    )
             prev_event_idx = cur_event_idx
             event_cond = all_event_conds[cur_event_idx]
 
@@ -867,6 +868,7 @@ class MovieRollStreamingPipeline(DiffusionPipeline):
                     event_cond=event_cond,
                     current_frame_index=current_frame_index,
                     inner_progress_bar=inner_pbar,
+                    event_transition=round_idx < dense_until,
                     **denoise_kwargs,
                 )
             finally:

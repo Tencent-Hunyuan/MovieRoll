@@ -100,6 +100,10 @@ def apply_rotary_emb(
     cos, sin = reshape_for_broadcast(freqs_cis, x)  # [S, D]
     # real * cos - imag * sin
     # imag * cos + real * sin
+    if x.is_cuda and x.dtype == torch.bfloat16 and x.size(-1) == 128 and not torch.is_grad_enabled():
+        # The fused inference kernel rounds the sine product before the cosine FMA.
+        values = x.float()
+        return torch.addcmul(rotate_half(values) * sin, values, cos).to(x.dtype)
     x_out = (x.float() * cos + rotate_half(x.float()) * sin).type_as(x)
 
     return x_out

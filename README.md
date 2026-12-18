@@ -33,7 +33,8 @@ https://github.com/user-attachments/assets/2d4287cd-ae78-4870-8cd9-fec0edb21ecf
 
 ## 🔥 News!
 
-- **[2026.12.14]** 🎉 Consumer GPU support for `MovieRoll-Distilled` (T2V & I2V)! Runs on GPUs with as little as **12 GB VRAM** (~9.9 GiB peak VRAM, including 1-minute / 1,441-frame videos at 864×480 @ 24 fps), with automatic VRAM tiering (`--vram-mode auto|16gb|24gb|32gb|off`), staged low-RAM loading (< 30 GiB host RAM), and automatic `FA3 → FA2 → SDPA` attention fallback.
+- **[2026.12.18]** ⚡ Major inference speedup & **8 GB VRAM** support for `MovieRoll-Distilled` (T2V & I2V, up to 1-minute / 1,441-frame 864×480 @ 24 fps): BF16 fused fast path + two-slot async block offload, offline INT8 W8A8 + AdaLN-128 weights (now available on Hugging Face & ModelScope), SpargeAttn structured sparse attention (`--sparge-mode stable`), and untiled fused FP8/FP16 streaming VAE. On a single RTX 5090, 1-minute generation drops from **553.9 s** (lossless BF16 + SDPA/FA2 + FP16 VAE) to **170.2 s** (**3.25×**) in `32gb` mode, and runs untiled at **7.13 GiB** peak VRAM (**217.4 s**, **2.55×**) in `8gb` mode. This optimization workflow benefited from [ResearchBoost-Agent (RBA)](https://github.com/DAGroup-PKU/ResearchBoost-Agent). See [Fast & 8 GB inference](#int8-8gb).
+- **[2026.12.14]** 🎉 Consumer GPU support for `MovieRoll-Distilled` (T2V & I2V) with automatic VRAM tiering, staged low-RAM loading, and `FA3 → FA2 → SDPA` attention fallback.
 - **[2026.11.16]** 🚀 Day-0 support for [SGLang Diffusion](./sglang_movieroll/README.md) and [vLLM-Omni](./vllm_omni_movieroll/README.md).
 - **[2026.11.16]** 🎉 We release the MovieRoll code!
 
@@ -44,10 +45,10 @@ https://github.com/user-attachments/assets/2d4287cd-ae78-4870-8cd9-fec0edb21ecf
 - [x] Release training and inference code
 - [x] Release model weights
 - [x] Support SGLang and vLLM-Omni
-- [x] Support consumer GPUs (RTX 5090 / 4090 / 4070 Ti and **12 GB+ VRAM** GPUs for `MovieRoll-Distilled`, including 1-minute generation)
+- [x] Support consumer GPUs (RTX 5090 / 4090 / 4070 Ti and **8 GB+ VRAM** GPUs for `MovieRoll-Distilled`, including 1-minute generation)
 - [ ] Add Gradio support
-- [ ] Improve inference efficiency
-- [x] Add streaming playback: decode and output video while generation continues (native inference via `--stream-playback`)
+- [x] Improve inference efficiency (BF16 fused fast path, offline INT8 + AdaLN-128 folding, SpargeAttn `stable` mode, untiled fused streaming VAE)
+- [x] Add streaming playback (12 GB+): decode and output video while generation continues (native inference via `--stream-playback`)
 
 <a id="overview"></a>
 
@@ -72,6 +73,8 @@ MovieRoll is a systematic framework for rolling out long-form videos, from a sup
 | MovieRoll-Base | T2V (text-to-video), I2V (image-to-video) | 480p (arbitrary aspect ratios) | 50 | AnnealCFG | [HuggingFace](https://huggingface.co/yunyangge/MovieRoll/tree/main/base)/[ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
 | MovieRoll-Distilled (T2V) | T2V (text-to-video) | 480 × 864 / 864 × 480 | 5 | No CFG | [HuggingFace](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/t2v)/[ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
 | MovieRoll-Distilled (I2V) | I2V (image-to-video) | 480 × 864 / 864 × 480 | 5 | No CFG | [HuggingFace](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/i2v)/[ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
+| MovieRoll-Distilled (T2V, INT8) | T2V (inference-only, INT8 + AdaLN-128) | 480 × 864 / 864 × 480 | 5 | No CFG | [HuggingFace](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/t2v-int8)/[ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
+| MovieRoll-Distilled (I2V, INT8) | I2V (inference-only, INT8 + AdaLN-128) | 480 × 864 / 864 × 480 | 5 | No CFG | [HuggingFace](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/i2v-int8)/[ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
 
 <a id="setup"></a>
 
@@ -79,24 +82,36 @@ MovieRoll is a systematic framework for rolling out long-form videos, from a sup
 
 ### Runtime and GPU setup
 
-The commands below use Python 3.12, CUDA-enabled PyTorch, and the installed FlashAttention kernels. FlashAttention-3 is built from its `hopper/` directory and needs a Hopper (sm90) GPU such as the H100; check that the kernel build supports your GPU before starting a long run. Run all commands from the repository root after installation.
+The commands below use Python 3.12, CUDA-enabled PyTorch >= 2.10, torchvision >= 0.25, and the installed FlashAttention kernels. FlashAttention-3 is built from its `hopper/` directory and needs a Hopper (sm90) GPU such as the H100; check that the kernel build supports your GPU before starting a long run. Run all commands from the repository root after installation.
 
 | Launch configuration | Purpose | Settings |
 |---|---|---|
 | 8 GPUs | Optional multi-GPU inference | `torchrun --nproc_per_node=8`; `--sp-size 8`, `--shard-world 8` |
-| 1 GPU (Server) | Default Quick Start (Base & Distilled) | `python`; `--sp-size 1`; full GPU-resident path on >= 48 GB GPUs |
-| 1 GPU (Consumer, >= 12 GB) | `MovieRoll-Distilled` (T2V & I2V, up to 1 min) | `python`; `--sp-size 1`; auto-detected via `--vram-mode auto` (or `16gb` / `24gb` / `32gb`) |
+| 1 GPU (Server) | Default Quick Start (Base & Distilled) | `python`; `--sp-size 1`; Distilled auto mode stages models at 36–48 GiB and keeps them on GPU above 48 GiB |
+| 1 GPU (Consumer, >= 8 GB) | `MovieRoll-Distilled` (T2V & I2V, up to 1 min) | `python`; `--sp-size 1`; auto-detected via `--vram-mode auto` (or `8gb` / `12gb` / `16gb` / `24gb` / `32gb`) |
 
 For other GPU counts, `--sp-size` must divide both the GPU count and the model's 16 attention heads; with FSDP, `--shard-world` must also divide the GPU count and be divisible by `--sp-size`. Single-process inference does not use FSDP. The examples use BF16 transformer computation.
 
-**Consumer GPUs (`MovieRoll-Distilled` T2V & I2V):** Single-GPU distilled inference automatically detects GPU VRAM (`--vram-mode auto`) and selects the optimal low-VRAM profile, running on **12 GB+ VRAM GPUs** (32 GB host RAM recommended) with no extra flags. You can also select a tier explicitly with `--vram-mode {auto,16gb,24gb,32gb,off}`:
+**Consumer GPUs (`MovieRoll-Distilled` T2V & I2V):** Single-GPU distilled inference selects a preset automatically with `--vram-mode auto`, or explicitly via `--vram-mode {auto,8gb,12gb,16gb,24gb,32gb,off}` (32 GB host RAM recommended; INT8 AdaLN-128 recommended on 8 GB GPUs).
 
-| `--vram-mode` | Target GPUs | Offload / KV / VAE Strategy | Measured Peak VRAM (864×480) |
-|---|---|---|---|
-| `16gb` | 12–16 GB (e.g., RTX 4070 Ti Super / 4080 / 5070 Ti / 5080 / 12 GB cards) | Sync block offload, all-CPU KV, spatial-tiled streaming VAE | **~9.8–9.9 GiB** (incl. 1-min 1,441f) |
-| `24gb` | 24 GB (e.g., RTX 4090 / 3090) | Streamed block offload, hybrid KV (6 GPU + 48 CPU), untiled VAE | **~17.8–22 GiB** |
-| `32gb` | 32 GB (e.g., RTX 5090) | Streamed block offload, all-GPU KV, untiled VAE | **~17.8–22 GiB** |
-| `off` | >= 48 GB (e.g., A100 / H100 / H200) | Full GPU-resident path | Original path |
+| `--vram-mode` | Target GPUs | Recommended Weights | Offload / KV / VAE Strategy | Peak VRAM (1-min 1,441f, 864×480) |
+|---|---|---|---|---|
+| `8gb` | 8 GB | INT8 AdaLN-128 | Two-slot async block offload, CPU KV, untiled low-memory fused VAE (tiling fallback) | **7.13 GiB** (INT8 + stable Sparge) |
+| `12gb` / `16gb` | 12–16 GB (e.g., RTX 4070 Ti / 4080 / 5070 Ti / 5080) | BF16 or INT8 | Resident prefix blocks + two-slot async offload, CPU KV, untiled fused VAE (tiling fallback) | **~10–15 GiB** (tier / precision dependent) |
+| `24gb` | 24 GB (e.g., RTX 4090 / 3090) | BF16 or INT8 | Resident prefix (all 54 blocks for INT8 AdaLN-128) + async offload, hybrid KV (6 GPU + 48 CPU), untiled fused VAE | **~18–22 GiB** |
+| `32gb` | 32 GB (e.g., RTX 5090) | BF16 or INT8 | Resident prefix (all 54 blocks for INT8 AdaLN-128) + async offload, all-GPU KV, untiled fused VAE | **~18–25 GiB** |
+| `off` | >= 48 GB (e.g., A100 / H100 / H200) | BF16 | Disable presets; keep weights on GPU unless explicitly offloaded | Full GPU-resident path |
+
+**1-minute (1,441 frames, 864×480 @ 24 fps) benchmark on a single RTX 5090** (same prompt, warm DiT + untiled streaming VAE + MP4):
+
+| Configuration | Precision (DiT / VAE) | `--vram-mode` | DiT | VAE + MP4 | Total | Speedup | Peak VRAM |
+|---|---|---|---:|---:|---:|---:|---:|
+| BF16 + SDPA + FP16 cuDNN VAE | Lossless / Lossless | `32gb` | 471.8 s | 82.2 s | **553.9 s** | 1.00× | 27.46 GiB |
+| BF16 + FA2 + FP16 cuDNN VAE | Lossless / Lossless | `32gb` | 469.4 s | 82.0 s | **551.4 s** | 1.00× | 27.46 GiB |
+| BF16 + SageAttention + FP8 VAE | BF16 weights + Sage / FP8 | `32gb` | 318.1 s | 38.1 s | **356.3 s** | 1.55× | 17.37 GiB |
+| INT8 AdaLN-128 + SageAttention + FP8 VAE | INT8 + Sage / FP8 | `32gb` | 193.0 s | 36.1 s | **229.1 s** | 2.42× | 22.95 GiB |
+| INT8 AdaLN-128 + SpargeAttn (`stable`) + FP8 VAE | INT8 + Sparge / FP8 | `32gb` | 133.7 s | 36.5 s | **170.2 s** | **3.25×** | 25.27 GiB |
+| INT8 AdaLN-128 + SpargeAttn (`stable`, capped 8 GB) + FP8 VAE | INT8 + Sparge / Low-mem FP8 | `8gb` | — | — | **217.4 s** | **2.55×** | **7.13 GiB** |
 
 ```bash
 git clone --single-branch https://github.com/Tencent-Hunyuan/MovieRoll.git && cd MovieRoll
@@ -122,7 +137,7 @@ pass `--attention-backend sage`. Outputs are visually very close to default FA3/
 Minimum CUDA Toolkit versions by GPU architecture: Ampere (`8.0`/`8.6`, RTX 3090) ≥ 12.0 · Hopper (`9.0`, H100/H200) ≥ 12.3 · Ada (`8.9`, RTX 4090/4070 Ti) ≥ 12.4 · Blackwell (`12.0`, RTX 5090/5080/5070 Ti) ≥ 12.8.
 
 ```bash
-# PyTorch <= 2.13:
+# PyTorch 2.10–2.13:
 pip install -e ".[sage]" --no-build-isolation
 
 # Or build from source (recommended when targeting a specific arch or on PyTorch >= 2.14):
@@ -136,11 +151,31 @@ EXT_PARALLEL=4 MAX_JOBS=8 pip install . --no-build-isolation && cd ..
 
 </details>
 
+<details>
+<summary>⚡ Optional: SpargeAttn (Sparse Attention for Distilled 1-Minute Speedup)</summary>
+
+[SpargeAttn](https://github.com/thu-ml/SpargeAttn) (`spas_sage_attn`) accelerates long-context DiT sampling on Ampere / Ada / Hopper / Blackwell GPUs. Pass `--attention-backend sparge --sparge-mode stable` (recommended; keeps clean KV writes, KV rebuilds, and event-switch transitions dense). Installing `sage` alongside `sparge` accelerates those dense calls too.
+
+```bash
+# PyTorch 2.10–2.13 (install both SageAttention and SpargeAttn):
+pip install -e ".[sage,sparge]" --no-build-isolation
+
+# Or build SpargeAttn from source (recommended when targeting a specific arch or on PyTorch >= 2.14):
+git clone https://github.com/thu-ml/SpargeAttn.git && cd SpargeAttn
+git checkout ae5b629
+# If using PyTorch >= 2.14 (which requires C++20 ATen headers):
+#   sed -i 's/-std=c++17/-std=c++20/g' setup.py
+# Optional: set TORCH_CUDA_ARCH_LIST (e.g. "8.9" for 4090, "12.0" for 5090, "9.0" for H100/H200)
+EXT_PARALLEL=4 MAX_JOBS=8 pip install . --no-build-isolation && cd ..
+```
+
+</details>
+
 ### 🧱 Download Checkpoints
 
 The MovieRoll weights are hosted on Hugging Face ([yunyangge/MovieRoll](https://huggingface.co/yunyangge/MovieRoll)) and ModelScope ([beihai123/MovieRoll](https://modelscope.cn/models/beihai123/MovieRoll)). For Hugging Face, accept the repository's access conditions and authenticate with `hf auth login` before downloading gated weights.
 
-**1. Download one MovieRoll checkpoint.** Set `MODEL` to `base`, `distilled/t2v`, or `distilled/i2v`:
+**1. Download one MovieRoll checkpoint.** Set `MODEL` to `base`, `distilled/t2v`, `distilled/i2v`, `distilled/t2v-int8`, or `distilled/i2v-int8`:
 
 ```bash
 MODEL=distilled/t2v
@@ -170,7 +205,9 @@ ckpts/
     ├── base/                    # download if selected
     └── distilled/
         ├── t2v/                 # download if selected
-        └── i2v/                 # download if selected
+        ├── i2v/                 # download if selected
+        ├── t2v-int8/            # optional pre-quantized INT8 (inference-only)
+        └── i2v-int8/            # optional pre-quantized INT8 (inference-only)
 ```
 
 Each selected model directory contains `config.json` and `model.safetensors`. Its config supplies model-specific sampling defaults; reference copies are in [`movieroll/configs/models/`](./movieroll/configs/models). Training initialization weights are covered in the [training guide](./docs/TRAINING.md).
@@ -211,6 +248,32 @@ python generate_movieroll.py \
 
 Output: `./outputs/samples/default/rank0_sample_0.mp4`.
 
+<a id="int8-8gb"></a>
+
+### Fast consumer GPU & 8 GB inference
+
+**Option A — Lossless BF16 fast path (16–32 GB GPUs, out of the box):** Use the downloaded BF16 distilled checkpoint directly with `--sp-size 1` and `--vram-mode auto` (the default). Fused BF16 DiT kernels, two-slot async block offload, and the untiled fused streaming VAE activate automatically; add `--attention-backend sage` for extra speedup if SageAttention is installed.
+
+**Option B — Offline INT8 + SpargeAttn (fastest on 12–32 GB GPUs, recommended on 8 GB GPUs):** Install SageAttention and [SpargeAttn](https://github.com/thu-ml/SpargeAttn) (`spas_sage_attn`), then either download the pre-quantized `distilled/t2v-int8` / `distilled/i2v-int8` folder directly from Hugging Face or ModelScope, or generate it locally once on CPU via `quantize_int8` (**inference-only**, rejected by training entry points). The same quantized folder works across `8gb`–`32gb` single-GPU presets and multi-GPU sequence parallelism.
+
+```bash
+# 1. Download pre-quantized weights (or quantize locally on CPU):
+# hf download yunyangge/MovieRoll --include "distilled/t2v-int8/*" --local-dir ./ckpts/movieroll
+python -m movieroll.scripts.quantize_int8 \
+  --input ckpts/movieroll/distilled/t2v \
+  --output ckpts/movieroll/distilled/t2v-int8 --device cpu --adaln-rank 128
+
+# 2. 1-minute (1,441 frames) inference (use --vram-mode auto on any GPU, or --vram-mode 8gb explicitly)
+python generate_movieroll.py \
+  --model ckpts/movieroll/distilled/t2v-int8 --sp-size 1 \
+  --prompt "A climber ascends an indoor climbing wall as the camera follows her." \
+  --seed 3374 --video-length 1441 --vram-mode auto \
+  --attention-backend sparge --sparge-mode stable --vae-conv-mode auto \
+  --output-dir ./outputs
+```
+
+Leave `--stream-playback` disabled on 8 GB GPUs so the DiT is released before VAE decoding. Streaming playback keeps both models resident and requires at least 12 GB of VRAM.
+
 <a id="inference-options"></a>
 
 ## ⚙️ Inference Options
@@ -227,14 +290,17 @@ Common inference options are listed below. `--model` (or `--dit-weight`) is requ
 --height 480 --width 864           # resolution, multiples of 16
 --seed 930                         # noise seed of --prompt / --prompt-list (defaults to --global-seed 930); CSV rows use their seed column
 --context-noise 0.15               # noise added to the cached history; the model's config sets it: 0.05 (base), 0.15 (distilled/t2v), 0 (distilled/i2v)
---attention-backend fa3            # fa3, or sage for SageAttention (about 1.4x faster)
+--vram-mode auto                   # auto | 8gb | 12gb | 16gb | 24gb | 32gb | off (single-GPU distilled VRAM tier)
+--attention-backend auto           # auto (FA3 -> FA2 -> SDPA), or explicit fa3 | fa2 | sdpa | sage | sparge
+--sparge-mode stable               # stable (layered + dense KV/event-switch protection) or uniform (with --sparge-topk 0.35)
+--vae-conv-mode auto               # auto | fp8 | cudnn | eager (convolution mode for the fused FP16 streaming VAE)
 --vae-parallel-mode none           # sp: split the VAE decode (PS-VAE) across each sequence-parallel group
 --sp-size 8                        # sequence-parallel group size; 8 for eight GPUs, 1 for a single GPU
 --shard-world 8                    # FSDP shard group size; must divide the number of GPUs (with fewer than 8, use that number)
 --num-videos-per-prompt 1          # videos per prompt, each with its own noise
 --output-type video                # video (mp4), pt (decoded tensor) or latent (distilled only)
 --output-dir ./outputs             # where the videos are written
---stream-playback false            # write each chunk as it is finalized, so the mp4 plays while generating (distilled only)
+--stream-playback false            # write MP4 during rollout (distilled only, 12 GB+ VRAM, incompatible with PS-VAE)
 ```
 
 Example `--prompt-csv` files, single- and multi-event, for the base and distilled models, are in [`example/`](./example).
@@ -300,10 +366,12 @@ Contributions are welcome! Before opening a Pull Request, please read the [contr
 - [Rolling Forcing](https://github.com/TencentARC/RollingForcing)
 - [FlashAttention](https://github.com/Dao-AILab/flash-attention)
 - [SageAttention](https://github.com/thu-ml/SageAttention)
+- [SpargeAttn](https://github.com/thu-ml/SpargeAttn)
 - [SGLang](https://github.com/sgl-project/sglang)
 - [vLLM-Omni](https://github.com/vllm-project/vllm-omni)
 - [Qwen2.5-VL](https://github.com/QwenLM/Qwen2.5-VL)
 - [Glyph-ByT5](https://github.com/AIGText/Glyph-ByT5)
+- [ResearchBoost-Agent](https://github.com/DAGroup-PKU/ResearchBoost-Agent)
 
 ## ⭐ Star History
 

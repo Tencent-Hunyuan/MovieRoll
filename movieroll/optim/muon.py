@@ -31,7 +31,7 @@ def zeropower_via_newtonschulz5(G, steps = 5):
     S'_{ii} ~ Uniform(0.5, 1.5); that costs no model performance and needs fewer steps.
     """
     if isinstance(G, DTensor):
-        device_mesh = G.device_mesh
+        device_mesh, placements = G.device_mesh, G.placements
         G = G.full_tensor()
     else:
         device_mesh = None
@@ -51,10 +51,10 @@ def zeropower_via_newtonschulz5(G, steps = 5):
     if G.size(-2) > G.size(-1):
         X = X.mT
     
-    if device_mesh != None:
-        return DTensor.from_local(X, device_mesh) 
-    else:
-        return X
+    if device_mesh is not None:
+        # Match the parameter shard before the in-place update, including empty embedding shards.
+        return DTensor.from_local(X, device_mesh).redistribute(placements=placements)
+    return X
 
 class Muon(torch.optim.Optimizer):
     """Muon - MomentUm Orthogonalized by Newton-schulz.

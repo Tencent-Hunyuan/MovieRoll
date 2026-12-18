@@ -22,6 +22,7 @@ a finished sample should be.
 """
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import os
 import subprocess
 import threading
@@ -70,10 +71,12 @@ def frames_from_chunk(chunk, already_unit_range=False):
         yield np.ascontiguousarray(frames[:, index].transpose(1, 2, 0))
 
 
-class FragmentedMp4Writer:
+class FragmentedMP4Writer:
     """Pipe frames to ffmpeg as a fragmented mp4, then remux to a plain mp4 on close."""
 
-    def __init__(self, path, size, fps=24, crf=18, preset="veryfast", keyframe_interval=8):
+    _TIMEOUT = 60
+
+    def __init__(self, path, size, fps=24, crf=18, preset="veryfast", keyframe_interval=8, *, async_write=False):
         # `-tune zerolatency` is what makes the file playable mid-write: x264 buffers `rc-lookahead` frames
         # (40 by default) before emitting anything, which would hold the first fragment back by ~2.5 chunks.
         width, height = int(size[0]), int(size[1])
@@ -84,7 +87,11 @@ class FragmentedMp4Writer:
         self._fragmented_path = f"{self.path}.fragmented.mp4"
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         self._frames_written = 0
-        self._published = False
+        self._state = "open"
+        # Serialize producers, but let abort terminate ffmpeg while a write or future is blocked.
+        self._io_lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._pending = None
         self._proc = subprocess.Popen(
             [
                 _ffmpeg_exe(), "-y", "-loglevel", "error",
@@ -100,6 +107,7 @@ class FragmentedMp4Writer:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
+        self._pool = ThreadPoolExecutor(max_workers=1) if async_write else None
         # Drain stderr continuously so ffmpeg cannot stall on a full pipe buffer during long runs.
         self._stderr_chunks = deque()
         self._stderr_bytes = 0
@@ -120,12 +128,15 @@ class FragmentedMp4Writer:
         self._stderr_thread.join(timeout=2.0)
         return b"".join(self._stderr_chunks).decode("utf-8", "replace")[-limit:]
 
-    def _close_stdin(self):
+    def _close_stdin(self, *, ignore_errors=False):
         if self._proc.stdin is not None and not self._proc.stdin.closed:
             try:
                 self._proc.stdin.close()
             except BrokenPipeError:
                 pass
+            except (OSError, ValueError, RuntimeError):
+                if not ignore_errors:
+                    raise
 
     def _stop_proc(self, terminate=False):
         if terminate:
@@ -135,16 +146,32 @@ class FragmentedMp4Writer:
                 code = self._proc.wait(timeout=5.0)
             except subprocess.TimeoutExpired:
                 self._proc.kill()
-                code = self._proc.wait()
-            self._close_stdin()
+                code = self._proc.wait(timeout=5.0)
+            self._close_stdin(ignore_errors=True)
         else:
             self._close_stdin()
-            code = self._proc.wait()
+            code = self._proc.wait(timeout=self._TIMEOUT)
         self._stderr_thread.join(timeout=2.0)
         return code
 
     def write(self, frame):
         """Append one `[H, W, 3]` uint8 frame."""
+        with self._io_lock:
+            self._drain()
+            with self._lock:
+                self._require_open()
+                if self._pool is not None:
+                    self._pending = self._pool.submit(self._write_frame, frame)
+            if self._pool is None:
+                self._write_frame(frame)
+            else:
+                self._drain()
+
+    def _require_open(self):
+        if self._state != "open":
+            raise RuntimeError(f"MP4 writer is {self._state}")
+
+    def _write_frame(self, frame):
         frame = np.ascontiguousarray(frame)
         if frame.shape != (self.height, self.width, 3) or frame.dtype != np.uint8:
             raise ValueError(
@@ -152,25 +179,65 @@ class FragmentedMp4Writer:
             )
         try:
             self._proc.stdin.write(frame.tobytes())
+            if self._pool is not None:
+                # Keep even a final short buffered write inside the timed worker.
+                self._proc.stdin.flush()
         except BrokenPipeError:
             raise RuntimeError(f"ffmpeg stopped accepting frames: {self._stderr_tail()}") from None
         self._frames_written += 1
 
     def write_chunk(self, chunk, already_unit_range=False):
-        """Append every frame of one decoded chunk; returns how many were written."""
+        """Return the frame count. Async callers transfer ownership of the CPU chunk."""
+        with self._io_lock:
+            self._drain()
+            with self._lock:
+                self._require_open()
+                if self._pool is not None:
+                    self._pending = self._pool.submit(self._write_chunk, chunk, already_unit_range)
+                    return chunk.shape[-3]
+            return self._write_chunk(chunk, already_unit_range)
+
+    def _drain(self):
+        with self._lock:
+            pending, self._pending = self._pending, None
+        if pending is not None:
+            try:
+                pending.result(timeout=self._TIMEOUT)
+            except BaseException:
+                self.abort()
+                raise
+
+    def _write_chunk(self, chunk, already_unit_range):
         written = 0
         for frame in frames_from_chunk(chunk, already_unit_range=already_unit_range):
-            self.write(frame)
+            self._write_frame(frame)
             written += 1
         return written
 
     def close(self):
         """Finish the fragmented file, remux it losslessly, and leave `path` in place."""
-        if self._published:
-            return self.path
-        if self._frames_written == 0:
-            self.abort()
-            return None
+        with self._io_lock:
+            self._drain()
+            with self._lock:
+                if self._state == "closed":
+                    return self.path if self._frames_written else None
+                self._require_open()
+                self._state = "closing"
+                try:
+                    if self._pool is not None:
+                        self._pool.shutdown()
+                    if self._frames_written:
+                        self._publish()
+                    else:
+                        self._stop_proc(terminate=True)
+                        _remove_if_exists(self._fragmented_path)
+                except BaseException:
+                    self.abort()
+                    raise
+                self._state = "closed"
+                return self.path if self._frames_written else None
+
+    def _publish(self):
         code = self._stop_proc()
         if code != 0:
             _remove_if_exists(self._fragmented_path)
@@ -183,7 +250,7 @@ class FragmentedMp4Writer:
                     "-i", self._fragmented_path,
                     "-c", "copy", "-movflags", "+faststart", remux_path,
                 ],
-                capture_output=True,
+                capture_output=True, timeout=self._TIMEOUT,
             )
             if remux.returncode != 0:
                 raise RuntimeError(
@@ -193,8 +260,6 @@ class FragmentedMp4Writer:
         finally:
             _remove_if_exists(remux_path)
         _remove_if_exists(self._fragmented_path)
-        self._published = True
-        return self.path
 
     @property
     def fragmented_path(self):
@@ -206,8 +271,18 @@ class FragmentedMp4Writer:
 
     def abort(self):
         """Stop without remuxing and drop the partial file."""
-        self._stop_proc(terminate=True)
-        _remove_if_exists(self._fragmented_path)
+        with self._lock:
+            if self._state in ("closed", "aborted"):
+                return
+            self._state = "aborted"
+            try:
+                # Kill the reader before joining a worker blocked in stdin.write().
+                self._stop_proc(terminate=True)
+            finally:
+                if self._pool is not None:
+                    self._pool.shutdown(wait=False, cancel_futures=True)
+                self._pending = None
+                _remove_if_exists(self._fragmented_path)
 
     def __enter__(self):
         return self
@@ -218,3 +293,6 @@ class FragmentedMp4Writer:
         else:
             self.abort()
         return False
+
+
+FragmentedMp4Writer = FragmentedMP4Writer

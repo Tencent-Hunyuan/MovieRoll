@@ -34,24 +34,27 @@ import argparse
 import gc
 import os
 import random
-from contextlib import ExitStack
-from typing import NamedTuple
+import time
 
+import psutil
 import torch
 import torch.distributed as dist
-import torchvision
 from accelerate.utils import send_to_device, set_seed
 from diffusers.utils import check_min_version
 
+from movieroll.commons.kernels import supports_inference_kernels
 from movieroll.commons.constants import (
     BYT5_CKPT,
     BYT5_COLOR,
     BYT5_FONT,
     BYT5_GOOGLE,
+    DISTILLED_480P_SIZE,
     MODEL_TYPE,
     NUM_TRAIN_TIMESTEPS,
 )
-from movieroll.commons.offload import auto_offload_model, get_gpu_memory, offload_blocks_synchronously
+from movieroll.commons.offload import (
+    auto_offload_model, get_gpu_memory, offload_blocks_async, offload_blocks_synchronously,
+)
 from movieroll.commons.profiles import (
     I2V_BUCKET_BASE_SIZE,
     I2V_BUCKET_MAX_RATIO,
@@ -62,13 +65,26 @@ from movieroll.commons.profiles import (
     load_model_dir,
 )
 from movieroll.commons.streaming_config import StreamingConfig
-from movieroll.models.autoencoders.streaming_decode import StreamingChunkDecoder
-from movieroll.models.autoencoders.streaming_vae import (
-    AutoencoderKLConv3D,
-    decode_latent_chunks_streaming,
-    resolve_streaming_decode_chunk_size,
+from movieroll.commons.vae_runtime import (
+    encode_i2v_anchors, load_decode_vae, prepare_vae_parallel_group, streaming_decode_and_save,
 )
-from movieroll.models.autoencoders.vae_loader import load_vae, vae_compression_ratios
+from movieroll.commons.vram_policy import (
+    GROUP_OFFLOAD_AUTO_VRAM_GIB,
+    KV_CACHE_OFFLOAD_AUTO_VRAM_GIB,
+    OFFLOAD_AUTO_VRAM_GIB,
+    PLAYBACK_VRAM_ERROR,
+    VRAM_PRESETS,
+    auto_preset,
+    configure_consumer_allocator,
+    needs_pinned_block_staging,
+    plan_resident_blocks,
+    resolve_vram_policy,
+    rollout_memory_guard,
+    trim_host_heap,
+)
+from movieroll.models.autoencoders.streaming_decode import StreamPlayback
+from movieroll.models.autoencoders.streaming_vae import AutoencoderKLConv3D
+from movieroll.models.autoencoders.vae_loader import vae_compression_ratios
 from movieroll.models.text_encoders import PROMPT_TEMPLATE
 from movieroll.models.text_encoders.byT5 import load_glyph_byT5_v2
 from movieroll.models.transformers.model_configs import MODEL_CONFIG
@@ -77,10 +93,13 @@ from movieroll.pipelines.movieroll_dmd_pipeline import MovieRollDMDPipeline
 from movieroll.pipelines.movieroll_pipeline import MovieRollStreamingPipeline
 from movieroll.pipelines.rolling_dmd_runtime import RollingMode
 from movieroll.schedulers.scheduling_flow_match_streaming import FlowMatchStreamingScheduler
-from movieroll.utils.file_utils import save_videos_grid
+from movieroll.utils.file_utils import save_sample
 from movieroll.utils.fsdp import apply_fsdp2, broadcast_from_first_replica, fsdp_device_mesh
 from movieroll.utils.image_condition import encode_input_image, open_input_image
-from movieroll.utils.load import load_text_encoder, load_transformer
+from movieroll.utils.load import (
+    build_meta_transformer, is_inference_checkpoint, is_int8_checkpoint, load_hunyuan_state_dict,
+    load_text_encoder, load_transformer,
+)
 from movieroll.utils.logging import setup_logger
 from movieroll.utils.multitask_utils import get_multitask_mask
 from movieroll.commons.parallel_states import (
@@ -90,11 +109,9 @@ from movieroll.commons.parallel_states import (
     get_sequence_parallel_state,
     init_nccl_process_group,
     initialize_sequence_parallel_state_v2,
-    initialize_vae_parallel_group,
     nccl_info,
 )
 from movieroll.utils.prompt_csv import read_prompt_csv
-from movieroll.utils.streaming_video_writer import FragmentedMp4Writer
 from movieroll.utils.torch_utils import PRECISION_TO_TYPE
 
 gc.set_threshold(7000, 100, 100)
@@ -103,27 +120,6 @@ check_min_version("0.31.0")
 
 # One VAE group per sp group for 8 GPUs at the default --sp-size 2.
 VAE_PARALLEL_RANKS_EXAMPLE = "0,1;2,3;4,5;6,7"
-OFFLOAD_AUTO_VRAM_GIB = 48
-GROUP_OFFLOAD_AUTO_VRAM_GIB = 36
-KV_CACHE_OFFLOAD_AUTO_VRAM_GIB = 28
-LOW_VRAM_GIB = 20
-
-
-class _VramPreset(NamedTuple):
-    tier: int | None
-    offload: bool
-    group_offload: bool
-    kv_placement: str
-    use_stream: bool
-    vae_spatial_tiling: bool
-
-
-VRAM_PRESETS = {
-    '16gb': _VramPreset(16, True, True, 'CPU', False, True),
-    '24gb': _VramPreset(24, True, True, 'hybrid', True, False),
-    '32gb': _VramPreset(32, True, True, 'GPU', True, False),
-    'off': _VramPreset(None, False, False, 'GPU', True, False),
-}
 
 
 def str_to_bool(value):
@@ -216,7 +212,7 @@ def parse_args(argv=None):
                         help="Decode and write each chunk as the rollout finalizes it, so the mp4 is playable "
                              "while the video is still being generated, and remux it to a plain mp4 at the end. "
                              "distilled chain, video output (T2V and I2V); it decodes chunk by chunk on the "
-                             "saving rank, so it cannot be combined with --vae-parallel-mode.")
+                             "saving rank. Requires at least 12 GB of VRAM and --vae-parallel-mode none.")
     parser.add_argument('--vae-stream-decode-max-chunk-size', '--stream-decode-max-chunk-size', metavar='N',
                         type=lambda value: None if value == 'auto' else int(value),
                         dest='vae_stream_decode_max_chunk_size_override',
@@ -256,24 +252,28 @@ def parse_args(argv=None):
                         help="Legacy training-only FSDP2 CPU offload. Use --offload or --group-offload for inference "
                              "without FSDP.")
     parser.add_argument('--vram-mode', choices=('auto', *VRAM_PRESETS), default='auto',
-                        help="auto (default): select a preset by GPU VRAM for single-GPU distilled inference only. "
-                             "16gb: synchronous block offload, all KV on CPU, tiled VAE (~10 GiB peak). "
+                        help="auto (default): select a per-GPU preset for single-GPU or distributed INT8 distilled inference. "
+                             "8gb: CPU KV and streamed weights, untiled fast decode when eligible, otherwise spatial tiling. "
+                             "12gb/16gb: all KV on CPU, async block offload for supported models, otherwise synchronous. "
+                             "Uses untiled fast decode (one latent at 12 GB, two at 16 GB) when memory permits, "
+                             "otherwise spatial tiling. "
                              "24gb: streamed block offload, hybrid KV, untiled VAE (~18-22 GiB peak). "
-                             "32gb: streamed block offload, GPU KV, untiled VAE (~18-22 GiB peak). "
+                             "32gb: streamed block offload, GPU KV, untiled VAE. "
                              "off: disable presets for full-GPU inference. Explicit offload, tiling and "
                              "decode chunk settings override the preset.")
     parser.add_argument('--offload', choices=('auto', 'true', 'false'), default='auto',
                         help="Stage the text encoders, transformer and VAE on CPU between uses. "
-                             f"Auto enables this below {OFFLOAD_AUTO_VRAM_GIB} GiB for single-GPU distilled inference.")
+                             "For distilled inference on one GPU or with distributed INT8, auto stages all ranks "
+                             f"if any GPU has at most {OFFLOAD_AUTO_VRAM_GIB} GiB.")
     parser.add_argument('--group-offload', choices=('auto', 'true', 'false'), default='auto',
                         help="Offload text encoder and transformer blocks to CPU. Requires --offload auto or true. "
-                             f"Auto enables this below {GROUP_OFFLOAD_AUTO_VRAM_GIB} GiB for single-GPU distilled inference.")
+                             f"Auto enables this below {GROUP_OFFLOAD_AUTO_VRAM_GIB} GiB per GPU for distilled presets.")
     parser.add_argument('--kv-cache-offload', choices=('auto', 'true', 'false'), default='auto',
-                        help="Offload KV to pinned CPU memory (all layers for 16gb, sink-recent for 24gb). "
-                             f"Auto enables this below {KV_CACHE_OFFLOAD_AUTO_VRAM_GIB} GiB for single-GPU distilled inference.")
+                        help="Offload KV to pinned CPU memory (all layers for 8gb/12gb/16gb, sink-recent for 24gb). "
+                             f"Auto enables this below {KV_CACHE_OFFLOAD_AUTO_VRAM_GIB} GiB per GPU for distilled presets.")
     parser.add_argument('--vae-spatial-tiling', choices=('auto', 'true', 'false'), default='auto',
                         help="Tile single-device distilled VAE decode. "
-                             f"Auto enables this below {LOW_VRAM_GIB} GiB of VRAM.")
+                             "Auto uses tiling on the low-memory preset when untiled FP16 decode cannot fit.")
     parser.add_argument('--vae-parallel-mode', type=str, default='none', choices=list(VAE_PARALLEL_MODES),
                         help="PS-VAE: row-shard the streaming VAE decode across a group of ranks.")
     parser.add_argument('--vae-parallel-ranks', type=str, default=None,
@@ -284,7 +284,13 @@ def parse_args(argv=None):
     # ---- attention kernel ----
     parser.add_argument('--attention-backend', default='auto', choices=list(ATTENTION_BACKENDS),
                         help="Streaming attention kernel. Auto tries FA3 on Hopper, then FA2, then PyTorch SDPA. "
-                             "SageAttention 2 requires the `sageattention` package.")
+                             "Sage and Sparge require sageattention and spas_sage_attn respectively.")
+    parser.add_argument('--sparge-mode', choices=('stable', 'uniform'), default='stable',
+                        help="Use structural and event protection or a uniform sparse budget. Both keep KV writes dense.")
+    parser.add_argument('--sparge-topk', type=float, default=0.35,
+                        help="KV fraction for uniform mode or custom model depths, in (0, 1].")
+    parser.add_argument('--vae-conv-mode', choices=('auto', 'fp8', 'fp16', 'cudnn'), default='auto',
+                        help="Fast FP16 streaming decoder convolutions. Auto uses FP8 on SM89+, FP16 on SM80–86.")
 
     # ---- precision ----
     parser.add_argument('--precision', type=str, default='bf16', choices=['bf16', 'fp16'],
@@ -333,6 +339,8 @@ def parse_args(argv=None):
         # latent branch too, which destroys the latents; only distilled can export them.
         raise ValueError("--output-type latent is only supported with --sampling-mode distilled")
     if args.stream_playback:
+        if args.vram_mode == "8gb":
+            raise ValueError(PLAYBACK_VRAM_ERROR)
         if args.sampling_mode != "distilled":
             raise ValueError("--stream-playback is implemented for the distilled chain only")
         if args.output_type != "video":
@@ -509,7 +517,7 @@ def _check_i2v_video_length(video_length, chunk_size):
 def _check_vae_stream_decode_max_chunk_size(value, sampling_mode):
     """Reject the decode-chunk values the selected chain's decode cannot use, before any weight loads.
 
-    The chains read this profile value differently: distilled (`_streaming_decode_and_save`) takes whatever
+    The chains read this profile value differently: distilled (`streaming_decode_and_save`) takes whatever
     `int()` takes and decodes in one piece for <= 0, so None is unusable; base (the pipeline's `__call__`)
     decodes in one piece for None and otherwise needs a positive int. The check runs for every
     `--output-type`, so a latent export that never decodes still refuses a broken profile.
@@ -527,182 +535,6 @@ def _check_vae_stream_decode_max_chunk_size(value, sampling_mode):
             raise ValueError(f"{name} must be an integer or None on the base chain, got {value!r}")
         if value <= 0:
             raise ValueError(f"{name}={value}: the base chain decodes in one piece for None and rejects <= 0")
-
-
-def _streaming_decode_and_save(args, vae, device, latents, save_path):
-    """T-cache streaming decode of the distilled branch.
-
-    Undoes the VAE scale/shift and decodes in chunks of vae_stream_decode_max_chunk_size latent frames (<= 0
-    decodes in one piece). ``save_path=None`` means this rank only takes part in the (parallel) decode and
-    writes nothing.
-    """
-
-    # sample_validation's device is the int index returned by torch.cuda.current_device();
-    # decode_latent_chunks_streaming's autocast reads device.type, so normalise it to a torch.device.
-    if not isinstance(device, torch.device):
-        device = torch.device("cuda", int(device))
-    vae_dtype = PRECISION_TO_TYPE[str(args.vae_precision)]
-    max_chunk_size = int(args.vae_stream_decode_max_chunk_size or 0)
-    if args.output_type == 'video' and latents.shape[2] > 1:
-        writer = None
-        try:
-            with StreamingChunkDecoder(
-                vae, vae_dtype=vae_dtype, device=device, max_chunk_size=max_chunk_size,
-            ) as decoder:
-                for pixel_chunk in decoder.iter_decode(latents.cpu()):
-                    if save_path is None:
-                        continue
-                    if writer is None:
-                        height, width = pixel_chunk.shape[-2:]
-                        writer = FragmentedMp4Writer(save_path, (width, height), fps=args.video_fps)
-                    writer.write_chunk(pixel_chunk)
-            if writer is not None:
-                writer.close()
-        except BaseException:
-            if writer is not None:
-                writer.abort()
-            raise
-        return
-
-    latents = latents.to(device, dtype=vae_dtype)
-    scaling_factor = getattr(vae.config, "scaling_factor", None)
-    if scaling_factor is None or float(scaling_factor) == 0.0:
-        raise RuntimeError("streaming decode requires a non-zero VAE scaling_factor")
-    latents = latents / float(scaling_factor)
-    shift_factor = getattr(vae.config, "shift_factor", None)
-    if shift_factor is not None:
-        latents = latents + float(shift_factor)
-    if not callable(getattr(vae, "clear_cache", None)):
-        raise TypeError("streaming decode requires the streaming VAE")
-
-    latent_chunks = (
-        (latents,)
-        if max_chunk_size <= 0
-        else latents.split(max_chunk_size, dim=2)
-    )
-    decoded_chunks = decode_latent_chunks_streaming(vae, latent_chunks, vae_dtype=vae_dtype, device=device)
-    if save_path is None:
-        return
-    video = torch.cat(decoded_chunks, dim=2)
-    video = (video / 2 + 0.5).clamp(0, 1).cpu().float()
-    _save_sample(args, video, save_path)
-
-
-class _StreamPlayback:
-    """Decode and write each finalized chunk, so the file plays while the rollout continues."""
-
-    def __init__(self, args, vae, device, width, height, save_path):
-        self.path = save_path
-        self._cleanup = ExitStack()
-        self._offload = args.enable_offloading
-        self._decoder = StreamingChunkDecoder(
-            vae,
-            vae_dtype=PRECISION_TO_TYPE[str(args.vae_precision)],
-            device=device,
-            max_chunk_size=int(args.vae_stream_decode_max_chunk_size or 0),
-        )
-        self._writer = FragmentedMp4Writer(save_path, (width, height), fps=args.video_fps)
-        self.fragmented_path = self._writer.fragmented_path
-
-    @property
-    def frames_written(self):
-        return self._writer.frames_written
-
-    def on_chunk(self, chunk_index, latent_chunk):
-        if self._offload:
-            self._cleanup.enter_context(auto_offload_model(self._decoder.vae, self._decoder.device))
-            self._offload = False
-        for pixel_chunk in self._decoder.iter_decode(latent_chunk):
-            self._writer.write_chunk(pixel_chunk)
-
-    def _release_decoder(self):
-        with self._cleanup:
-            self._decoder.close()
-
-    def close(self):
-        try:
-            self._writer.close()
-        finally:
-            self._release_decoder()
-
-    def abort(self):
-        try:
-            self._release_decoder()
-        finally:
-            self._writer.abort()
-
-
-def _save_sample(args, video, save_path, n_rows=1):
-    """Write one decoded sample according to --output-type (`latent` never reaches here)."""
-    # Replace the EXTENSION, never a substring: an output dir, csv name or index containing "mp4" would
-    # otherwise be rewritten too and the file would land somewhere else.
-    stem = os.path.splitext(str(save_path))[0]
-    if args.output_type == "pt":
-        torch.save(video, stem + ".pt")
-        return
-    if video.shape[2] > 1:
-        save_videos_grid(video, str(save_path), rescale=False, n_rows=n_rows, fps=args.video_fps)
-    else:
-        # single-frame output: an mp4 of one frame is useless, write the frame instead
-        torchvision.utils.save_image(video[0, :, 0], stem + ".png")
-
-
-def _setup_vae_parallel_decode(args, vae, device, logger):
-    """--vae-parallel-mode: PS-VAE decode, i.e. the streaming decode row-sharded across a VAE group.
-
-    Every rank of a VAE group must decode the same latents, so each group has to live inside one sp group.
-    The check runs on every rank before raising, otherwise one rank would exit while the others block
-    forever in a later collective.
-    """
-    vae_group = initialize_vae_parallel_group(args.vae_parallel_mode, args.vae_parallel_ranks)
-    if args.vae_parallel_mode == "none":
-        return
-    if not callable(getattr(vae, "enable_parallel_decode", None)):
-        raise ValueError(
-            f"--vae-parallel-mode {args.vae_parallel_mode} requires the streaming VAE"
-        )
-    if nccl_info.sp_size > 1:
-        sp_ranks = set(dist.get_process_group_ranks(nccl_info.sp_group))
-    else:
-        sp_ranks = {dist.get_rank()}
-    ok = torch.tensor(
-        [int(vae_group is None or set(nccl_info.vae_group_ranks) <= sp_ranks)], device=device
-    )
-    dist.all_reduce(ok, op=dist.ReduceOp.MIN)
-    if not ok.item():
-        raise ValueError(
-            f"--vae-parallel-ranks {args.vae_parallel_ranks!r}: every VAE group must live inside one sp group"
-        )
-    if vae_group is not None:
-        vae.enable_parallel_decode(vae_group)
-    logger.info(
-        f"PS-VAE parallel decode: mode={args.vae_parallel_mode}, group ranks={nccl_info.vae_group_ranks}"
-    )
-
-
-def _configure_streaming_vae_chunk_size(args, vae, device, logger):
-    if args.sampling_mode != "distilled" or args.vae_stream_decode_max_chunk_size_override is not None:
-        return
-
-    vram = args.effective_vram_bytes
-    group = vae.parallel_decode_group
-    if group is not None:
-        # All PS-VAE ranks must decode identical temporal slices. Use the smallest GPU
-        # budget in the group and keep the single-GPU cap even when rows are sharded.
-        group_vram = torch.tensor(vram, dtype=torch.int64, device=device)
-        dist.all_reduce(group_vram, op=dist.ReduceOp.MIN, group=group)
-        vram = group_vram.item()
-
-    requested = args.vae_stream_decode_max_chunk_size
-    resolved = resolve_streaming_decode_chunk_size(requested, device, available_vram_bytes=vram)
-    if resolved != requested:
-        args.vae_stream_decode_max_chunk_size = resolved
-        scope = "smallest GPU in the PS-VAE group" if group is not None else "GPU"
-        logger.info(
-            f"Distilled VAE decode chunk size lowered from {requested} to {resolved} latent frames "
-            f"based on a {vram / (1 << 30):.2f} GiB VRAM budget for the {scope}. "
-            "Use --vae-stream-decode-max-chunk-size to override."
-        )
 
 
 def _set_rollout_sync_group(pipeline):
@@ -846,6 +678,11 @@ def _build_pipeline(args, device, vae, text_encoder, model, byt5_kwarg):
 def _sample_size(args, input_image):
     if input_image is not None and args.i2v_size_from_image:
         probe = open_input_image(input_image)
+        # The patch-budget buckets otherwise round the released landscape size down to 480x848.
+        if args.sampling_mode == "distilled" and (
+            (probe.height, probe.width) == DISTILLED_480P_SIZE or probe.width * 9 == probe.height * 16
+        ):
+            return DISTILLED_480P_SIZE
         return _closest_aspect_bucket(probe.height, probe.width)
     return args.height, args.width
 
@@ -862,7 +699,7 @@ def _history_frames(args, event_count):
 def _release_stage():
     gc.collect()
     torch.cuda.empty_cache()
-    if hasattr(getattr(torch.accelerator, "memory", None), "empty_host_cache"):
+    if hasattr(torch.accelerator.memory, "empty_host_cache"):
         torch.accelerator.memory.empty_host_cache()
 
 
@@ -879,14 +716,12 @@ def _preencode_inputs(args, pipeline, inputs, device, logger):
     _release_stage()
     logger.info("Released text encoders after prompt encoding")
 
-    anchors = [None] * len(images)
-    if any(images):
-        vae, *_ = load_vae(args.vae_precision, args.vae_path, logger=logger, device=device, streaming=True)
-        vae.disable_spatial_tiling()
-        for index, image in enumerate(images):
-            anchors[index] = encode_input_image(vae, args.vae_precision, device, image, *_sample_size(args, image)).cpu()
-        del vae
+    if pipeline.vae is None and any(images):
+        sizes = (_sample_size(args, image) for image in images)
+        anchors = encode_i2v_anchors(args, device, logger, images, sizes)
         _release_stage()
+    else:
+        anchors = [None] * len(images)
     return list(zip(conditions, anchors))
 
 
@@ -901,6 +736,9 @@ def sample_validation(args, device, pipeline, logger, dp_degree, dp_rank, inputs
 
     _distilled = args.sampling_mode == "distilled"
     if _distilled:
+        # A singleton custom group is equivalent to local decoding. Every other member
+        # must queue the same real rows, even when only the SP leader writes files.
+        parallel_decode = len(nccl_info.vae_group_ranks or ()) > 1
         # Few-step DMD weights need the DMD pipeline plus the tensor-step scheduler; the step list, context
         # noise and timestep shift come from the distilled profile.
         denoising_step_list = list(args.denoising_step_list)
@@ -983,11 +821,12 @@ def sample_validation(args, device, pipeline, logger, dp_degree, dp_rank, inputs
                 playback = None
                 try:
                     if args.stream_playback and is_saver:
-                        playback = _StreamPlayback(args, vae, device, target_width, target_height, save_path)
+                        playback = StreamPlayback(args, vae, device, target_width, target_height, save_path)
                         logger.info(
                             f"dp_rank {dp_rank} streaming playback writing to {playback.fragmented_path} "
                             f"(final mp4: {playback.path})"
                         )
+                    rollout_start = time.perf_counter()
                     result = pipeline.execute(
                         mode=RollingMode.SAMPLING,
                         prompt=prompt,
@@ -1012,23 +851,24 @@ def sample_validation(args, device, pipeline, logger, dp_degree, dp_rank, inputs
                     raise
                 # with i2v the input frame is output chunk 0, so the latents cover the whole video either way
                 latents = result.generated_latents
+                if playback is None:
+                    torch.cuda.synchronize(device)
+                    logger.info(f"DiT rollout took {time.perf_counter() - rollout_start:.3f} s")
                 if playback is None and args.output_type == "latent":
                     if is_saver:
                         latent_path = os.path.splitext(str(save_path))[0] + ".pt"
                         torch.save(latents.cpu(), latent_path)
                         logger.info(f'dp_rank {dp_rank} saved distilled latents to {latent_path}')
-                elif defer_vae:
+                elif defer_vae and produces_output and (is_saver or parallel_decode):
                     pending.append((latents.cpu(), save_path))
-                elif playback is None and produces_output and (
-                    is_saver or getattr(vae, "parallel_decode_group", None) is not None
-                ):
+                elif not defer_vae and playback is None and produces_output and (is_saver or parallel_decode):
                     # Parallel VAE decode is a collective: every rank of a VAE group decodes together.
                     if args.enable_group_offloading:
                         # Diffusers offloads the blocks itself. Release unused rollout allocations
                         # before the VAE starts reserving memory for its streaming decode.
                         torch.cuda.empty_cache()
                     with auto_offload_model(vae, device, enabled=args.enable_offloading):
-                        _streaming_decode_and_save(args, vae, device, latents, save_path)
+                        streaming_decode_and_save(args, vae, device, latents, save_path, logger)
                     if is_saver:
                         logger.info(f'dp_rank {dp_rank} saved distilled sample to {save_path}')
                 del result, latents
@@ -1069,7 +909,7 @@ def sample_validation(args, device, pipeline, logger, dp_degree, dp_rank, inputs
 
                 # one video per sp group
                 if nccl_info.rank_within_spgroup == 0:
-                    _save_sample(args, samples[0].unsqueeze(0), save_path, n_rows=1)
+                    save_sample(args, samples[0].unsqueeze(0), save_path, n_rows=1)
                     logger.info(f'dp_rank {dp_rank} saved sample to {save_path}')
             del samples
             gc.collect()
@@ -1122,7 +962,7 @@ def print_sample_configuration(args, logger, model, world_size, local_rank, rank
     logger.info(f"KV cache CPU offload                             : {args.enable_kv_cache_offload}")
     if args.consumer_tier:
         logger.info(f"Consumer GPU tier                                : {args.consumer_tier} GB ({args.kv_placement} KV)")
-    logger.info(f"Streaming VAE spatial tiling                     : {args.enable_vae_spatial_tiling}")
+    logger.info(f"Streaming VAE tiling request                     : {args.vae_spatial_tiling}")
     # ===============================================================================
     # Inference & Validation Configuration
     # ===============================================================================
@@ -1201,85 +1041,7 @@ def _resolve_master_weight_type(requested, use_fsdp):
     return requested
 
 
-def _configure_consumer_allocator(tier):
-    """Reuse growing attention workspaces and avoid rounding large pinned KV slots to powers of two."""
-    if not tier or os.getenv('PYTORCH_ALLOC_CONF') or os.getenv('PYTORCH_CUDA_ALLOC_CONF'):
-        return
-    settings = 'expandable_segments:True'
-    if tier == 16 and tuple(map(int, torch.__version__.split('.', 2)[:2])) >= (2, 14):
-        settings += ',pinned_max_round_threshold_mb:32'
-    configure = getattr(torch._C, '_accelerator_setAllocatorSettings', torch.cuda.memory._set_allocator_settings)
-    configure(settings)
-
-
-def _auto_preset(vram):
-    gib = vram / (1 << 30)
-    if gib < LOW_VRAM_GIB:
-        return VRAM_PRESETS['16gb']
-    if gib < KV_CACHE_OFFLOAD_AUTO_VRAM_GIB:
-        return VRAM_PRESETS['24gb']
-    if gib < GROUP_OFFLOAD_AUTO_VRAM_GIB:
-        return VRAM_PRESETS['32gb']
-    return VRAM_PRESETS['off']._replace(offload=gib < OFFLOAD_AUTO_VRAM_GIB)
-
-
-def _resolve_offloading(offload, group_offload, *, use_fsdp, preset):
-    """Return the resolved model and group offload flags."""
-    if offload == "false" and group_offload == "true":
-        raise ValueError("--group-offload true conflicts with --offload false")
-    if use_fsdp:
-        if "true" in (offload, group_offload):
-            raise ValueError("--offload true and --group-offload true require disabling FSDP, "
-                             "which already shards weights across GPUs")
-        return False, False
-
-    group = preset.group_offload if group_offload == 'auto' else group_offload == 'true'
-    enabled = preset.offload or group if offload == 'auto' else offload == 'true'
-    return enabled, enabled and group
-
-
-def _resolve_memory_policy(args, device, world_size, use_fsdp):
-    consumer_eligible = world_size == 1 and args.sampling_mode == 'distilled'
-    if args.vram_mode == 'auto' and consumer_eligible:
-        args.effective_vram_bytes = get_gpu_memory(device)
-        preset = _auto_preset(args.effective_vram_bytes)
-    else:
-        preset = VRAM_PRESETS['off' if args.vram_mode == 'auto' else args.vram_mode]
-        args.effective_vram_bytes = (preset.tier or OFFLOAD_AUTO_VRAM_GIB) * (1 << 30)
-
-    args.consumer_tier = preset.tier
-    args.enable_offloading, args.enable_group_offloading = _resolve_offloading(
-        args.offload, args.group_offload, use_fsdp=use_fsdp, preset=preset,
-    )
-    args.kv_placement = preset.kv_placement
-    if args.kv_cache_offload == 'false':
-        args.kv_placement = 'GPU'
-    elif args.kv_cache_offload == 'true' and args.kv_placement == 'GPU':
-        args.kv_placement = 'hybrid' if preset.tier else 'CPU'
-    args.enable_kv_cache_offload = args.kv_placement != 'GPU'
-    args.enable_vae_spatial_tiling = args.sampling_mode == 'distilled' and args.vae_parallel_mode == 'none' and (
-        preset.vae_spatial_tiling if args.vae_spatial_tiling == 'auto' else args.vae_spatial_tiling == 'true'
-    )
-    return consumer_eligible and args.enable_offloading, preset.use_stream
-
-
-def _load_decode_vae(args, device, logger, *, load_device):
-    vae, *_ = load_vae(args.vae_precision, args.vae_path, logger=logger, device=load_device, streaming=True)
-    vae.enable_streaming_spatial_tiling(args.enable_vae_spatial_tiling)
-    _setup_vae_parallel_decode(args, vae, device, logger)
-    _configure_streaming_vae_chunk_size(args, vae, device, logger)
-    return vae
-
-
-def main(args):
-
-    # ============================= Setup ==============================
-    # Setup distributed environment
-    torch.backends.cuda.matmul.allow_tf32 = True
-    # Without torchrun, importing `movieroll` has set RANK / LOCAL_RANK / WORLD_SIZE / MASTER_* for one process.
-    local_rank = int(os.environ["LOCAL_RANK"])
-    rank = int(os.environ["RANK"])
-    world_size = int(os.environ["WORLD_SIZE"])
+def _parallel_config(args, world_size):
     if args.sp_size is None:
         args.sp_size = 1 if world_size == 1 else 2
     if args.sp_size < 1:
@@ -1287,7 +1049,9 @@ def main(args):
     _check_seeds(args.global_seed, args.seed, args.sp_size)
     # FSDP is pointless for one process (it would shard over one rank), so a single-process run never uses it;
     # `--fsdp-sharding-strategy none` also drops it for several processes, each of which then holds the full weights.
-    use_fsdp = world_size > 1 and args.fsdp_sharding_strategy != 'none'
+    args.int8 = is_int8_checkpoint(args.dit_weight)
+    inference_only = world_size > 1 and is_inference_checkpoint(args.dit_weight)
+    use_fsdp = world_size > 1 and not inference_only and args.fsdp_sharding_strategy != 'none'
     if not use_fsdp:
         args.fsdp_sharding_strategy = 'none'
     # FSDP shard-group size (dp_shard * sp). The default 8 is one node per group. Lower it for more dp
@@ -1327,52 +1091,39 @@ def main(args):
         dp_replicate = 1
         print(f"world_size==shard_world({shard_world}) fall back hybrid to full-shard")
 
-    parallel_dims = ParallelDims(
+    dims = ParallelDims(
         dp_replicate=dp_replicate,
         dp_shard=dp_shard,
         sp=args.sp_size,
         world_size=world_size,
     )
-    torch.cuda.set_device(local_rank)
-    device = torch.device("cuda", local_rank)
-    staged, use_stream = _resolve_memory_policy(args, device, world_size, use_fsdp)
-    defer_vae = staged and not args.stream_playback
-    _configure_consumer_allocator(args.consumer_tier)
-    args.resolved_attention_backend = set_attention_backend(args.attention_backend)
-    init_nccl_process_group()
-    # a device mesh over one rank has no dimension to name; nothing below needs it for a single process
-    world_mesh = parallel_dims.build_mesh(device_type="cuda") if world_size > 1 else None
-    if parallel_dims.dp_enabled:
-        dp_mesh = world_mesh["dp"]
-        dp_degree, dp_rank = dp_mesh.size(), dp_mesh.get_local_rank()
-    else:
-        dp_degree, dp_rank = 1, 0
+    return dims, use_fsdp, inference_only
 
-    initialize_sequence_parallel_state_v2(parallel_dims, world_mesh)
 
-    if rank == 0 and args.output_dir is not None:
-        os.makedirs(args.output_dir, exist_ok=True)
+def _apply_vram_policy(args, policy, device, world_size):
+    """Agree on collective order across ranks while keeping block and KV placement local."""
+    staged = policy.staged
+    if world_size > 1:
+        # Auto 8/12 GB ranks keep their memory budget even when single-GPU DiT tuning is disabled.
+        low_playback = (args.stream_playback and args.vram_mode == "auto"
+                        and auto_preset(policy.effective_vram_bytes).tier == 8)
+        flags = torch.tensor([staged, low_playback], device=device, dtype=torch.int32)
+        dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+        staged, low_playback = map(bool, flags.tolist())
+        if low_playback:
+            raise ValueError(PLAYBACK_VRAM_ERROR)
 
-    # sync output_dir over all ranks
-    if args.output_dir is not None:
-        obj_list = [args.output_dir]
-        dist.broadcast_object_list(obj_list, src=0)
-        args.output_dir = obj_list[0]
+    args.effective_vram_bytes = policy.effective_vram_bytes
+    args.consumer_tier = policy.consumer_tier
+    args.enable_offloading = policy.enable_offloading or staged
+    args.enable_group_offloading = policy.enable_group_offloading
+    args.kv_placement = policy.kv_placement
+    args.enable_kv_cache_offload = policy.kv_placement != "GPU"
+    args.enable_vae_spatial_tiling = policy.enable_vae_spatial_tiling
+    return staged, staged and not args.stream_playback
 
-    logger = setup_logger(args.output_dir)
-    logger.info(f"--> args {args}")
-    logger.info(f"Attention backend resolved to {args.resolved_attention_backend} (requested {args.attention_backend})")
-    logger.info(f"dp_degree, dp_rank: {dp_degree, dp_rank}")
-    # Parse the prompt inputs before the weights load, so a mixed i2v / t2v CSV, a missing input image or a
-    # too short i2v video fails in seconds.
-    inputs = _load_prompt_inputs(args, logger, dp_degree, dp_rank)
 
-    # =========================== Build main model ===========================
-    master_dtype = PRECISION_TO_TYPE[args.master_weight_type]
-    cpu = torch.device("cpu")
-    load_device = cpu if args.enable_offloading else device
-    factor_kwargs = {'device': load_device, 'dtype': master_dtype}
-
+def _streaming_config(args):
     streaming_config_kwargs = dict(
         max_num_latent_frames=args.max_num_latent_frames,
         chunk_size=args.chunk_size,
@@ -1391,31 +1142,12 @@ def main(args):
             context_noise_enabled=args.context_noise_enabled,
             inference_context_noise=args.inference_context_noise,
         )
-    streaming_config = StreamingConfig(**streaming_config_kwargs)
-    factor_kwargs['streaming_config'] = streaming_config
-    args.streaming_config = streaming_config
+    return StreamingConfig(**streaming_config_kwargs)
 
-    def build_transformer():
-        logger.info(f"--> loading model from {args.dit_weight}")
-        model = load_transformer(args.model_type, args.dit_weight, factor_kwargs, logger, by_block=staged)
-        model.kv_cache_manager.offload_to_cpu = args.enable_kv_cache_offload
-        if args.kv_placement == 'hybrid':
-            model.kv_cache_manager.gpu_prefix = model.full_history_block_num
-        return model.eval()
 
-    model = None if staged else build_transformer()
-
-    # One seed per SP group (rank // sp_size is the group index). No timestep is drawn at inference -- the
-    # scheduler's fixed step list is used -- and each sample's noise comes from its own per-sample seed.
-    args.local_seed = args.global_seed + rank // args.sp_size
-    set_seed(args.local_seed)
-    random.seed(args.local_seed)
-    print(f"dp_rank: {dp_rank}, rank: {rank},  local_seed: {args.local_seed}")
-
-    # ============================= Build extra models =========================
-    vae = None if staged else _load_decode_vae(args, device, logger, load_device=load_device)
+def _load_text_encoders(args, logger, staged):
     logger.info(f"--> loading text encoder from {args.text_encoder_path}")
-    # the text encoder is FSDP-sharded below, so it is first loaded onto the cpu
+    cpu = torch.device("cpu")
     text_encoder = load_text_encoder(
         args.text_encoder_path,
         args.text_len,
@@ -1435,57 +1167,66 @@ def main(args):
         font_ann_path=args.multilingual_prompt_format_font_path,
         byt5_max_length=args.byt5_max_length,
     )
+    return text_encoder, byt5_kwarg
 
-    if args.enable_group_offloading:
-        from diffusers.hooks import apply_group_offloading
 
-        group_options = dict(
-            onload_device=device, offload_device=cpu, offload_type="block_level", num_blocks_per_group=1,
+def _shard_inference_models(args, model, text_encoder, parallel_dims, world_mesh, device, logger):
+    logger.info(f"--> Initializing FSDP with sharding strategy: {args.fsdp_sharding_strategy}")
+    fsdp_mesh = fsdp_device_mesh(parallel_dims, world_mesh, args.fsdp_sharding_strategy)
+    master_dtype = PRECISION_TO_TYPE[args.master_weight_type]
+    logger.info(f"FSDP device mesh: {fsdp_mesh}")
+
+    apply_fsdp2(
+        model=model,
+        dp_mesh=fsdp_mesh,
+        param_dtype=master_dtype,
+        reduce_dtype=torch.float32,
+        cpu_offload=args.use_cpu_offload,
+        reshard_after_forward_policy="default",
+        prefetch_depth=4,  # 4 at inference, 2 during training
+    )
+    target_device = torch.device("cpu") if args.use_cpu_offload else device
+    load_hunyuan_state_dict(model, args.dit_weight, logger, target_device=target_device)
+    logger.info("--> model loaded")
+
+    if fsdp_mesh.ndim == 2:     # hybrid with real replicas; a 1-D mesh holds distinct shards on every rank
+        broadcast_from_first_replica([model], world_mesh['dp_replicate'].get_group())
+
+    # Sharding the text encoder too saves more than 10 GB of peak memory for about 0.03 s of data time.
+    logger.info("--> Initializing FSDP for text encoder")
+    from torch.distributed.fsdp import fully_shard
+    for layer in text_encoder.model.layers:
+        # mesh=None shards over the whole world
+        fully_shard(layer, mesh=None)
+    fully_shard(text_encoder.model, mesh=None)
+    logger.info("--> FSDP for text encoder initialized")
+    return fsdp_mesh
+
+
+def _configure_transformer_placement(args, model, pipeline, inputs, device, logger, *, staged, use_stream, group_options):
+    """Place replicated weights after any staged text and image encoding."""
+    resident = 0
+    if staged and args.enable_group_offloading and args.consumer_tier not in (None, 8):
+        resident = plan_resident_blocks(
+            args, free_bytes=torch.cuda.mem_get_info(device)[0],
+            model_spec=(model.hidden_size, model.heads_num, len(model.double_blocks)),
+            sink_chunks=model.sink_chunks, recent_chunks=model.recent_chunks,
+            adaln_rank=model.adaln_basis.size(0) if model.adaln_basis is not None else None,
+            event_counts=tuple(map(len, inputs[5])), has_images=any(inputs[6]),
+            kernels_available=not args.int8 and supports_inference_kernels(device),
         )
-        stream_text = bool(args.consumer_tier) and use_stream
-        apply_group_offloading(text_encoder.model, **group_options, use_stream=stream_text, low_cpu_mem_usage=stream_text)
 
-    precomputed = None
-    if staged:
-        pipeline = _build_pipeline(args, device, None, text_encoder, None, byt5_kwarg)
-        del text_encoder, byt5_kwarg
-        precomputed = _preencode_inputs(args, pipeline, inputs, device, logger)
-        model = build_transformer()
-        pipeline.register_modules(transformer=model)
-
-    logger.info(f"  Total parameters = {sum(p.numel() for p in model.parameters()) / 1e6} M")
-
-    if use_fsdp:
-        # ============================= Build FSDP =========================
-        logger.info(
-            f"--> Initializing FSDP with sharding strategy: {args.fsdp_sharding_strategy}"
-        )
-        fsdp_mesh = fsdp_device_mesh(parallel_dims, world_mesh, args.fsdp_sharding_strategy)
-        logger.info(f"FSDP device mesh: {fsdp_mesh}")
-
-        apply_fsdp2(
-            model=model,
-            dp_mesh=fsdp_mesh,
-            param_dtype=master_dtype,
-            reduce_dtype=torch.float32,
-            cpu_offload=args.use_cpu_offload,
-            reshard_after_forward_policy="default",
-            prefetch_depth=4,  # 4 at inference, 2 during training
-        )
-        logger.info("--> model loaded")
-
-        if fsdp_mesh.ndim == 2:     # hybrid with real replicas; a 1-D mesh holds distinct shards on every rank
-            broadcast_from_first_replica([model], world_mesh['dp_replicate'].get_group())
-
-        # ============================FSDP for text encoder =========================
-        # Sharding the text encoder too saves more than 10 GB of peak memory for about 0.03 s of data time.
-        logger.info("--> Initializing FSDP for text encoder")
-        from torch.distributed.fsdp import fully_shard
-        for layer in text_encoder.model.layers:
-            # mesh=None shards over the whole world
-            fully_shard(layer, mesh=None)
-        fully_shard(text_encoder.model, mesh=None)
-        logger.info("--> FSDP for text encoder initialized")
+    if staged and args.enable_group_offloading and (resident or args.consumer_tier == 8):
+        if resident == len(model.double_blocks):
+            logger.info(f"INT8 DiT: {resident} resident blocks, no block offload")
+            pipeline.enable_offloading = False
+            args.enable_group_offloading = False
+        else:
+            logger.info(f"Async DiT offload: {resident} resident blocks, two streaming slots")
+        stage = needs_pinned_block_staging(args.consumer_tier, psutil.virtual_memory().available)
+        offload_blocks_async(model, device, resident=resident, stage=stage)
+        if args.consumer_tier in (8, 12, 16):
+            trim_host_heap()
     elif staged and args.enable_group_offloading and not use_stream:
         offload_blocks_synchronously(model, device)
     elif args.enable_group_offloading:
@@ -1498,29 +1239,153 @@ def main(args):
     elif not args.enable_offloading:
         logger.info("--> no FSDP: every rank holds complete weights")
         model.to(device)
-        text_encoder.model.to(device)
+
+
+@torch.no_grad()
+def _run_staged_decode(args, device, logger, pending, sample_sizes):
+    """Load only the decoder, after the rollout weights have been released."""
+    if not pending:
+        return
+    vae = load_decode_vae(args, device, logger, load_device=device, sample_sizes=sample_sizes, decode_only=True)
+    for latents, save_path in pending:
+        streaming_decode_and_save(args, vae, device, latents, save_path, logger)
+        if save_path is not None:
+            logger.info(f"Saved distilled sample to {save_path}")
+
+
+def main(args):
+    torch.backends.cuda.matmul.allow_tf32 = True
+    # Without torchrun, importing `movieroll` has set RANK / LOCAL_RANK / WORLD_SIZE / MASTER_* for one process.
+    local_rank = int(os.environ["LOCAL_RANK"])
+    rank = int(os.environ["RANK"])
+    world_size = int(os.environ["WORLD_SIZE"])
+    parallel_dims, use_fsdp, inference_only = _parallel_config(args, world_size)
+    torch.cuda.set_device(local_rank)
+    device = torch.device("cuda", local_rank)
+    policy = resolve_vram_policy(args, vram_bytes=get_gpu_memory(device), world_size=world_size, use_fsdp=use_fsdp)
+    configure_consumer_allocator(policy.consumer_tier)
+    args.resolved_attention_backend = set_attention_backend(args.attention_backend, args.sparge_topk, args.sparge_mode)
+    init_nccl_process_group()
+    staged, defer_vae = _apply_vram_policy(args, policy, device, world_size)
+    # a device mesh over one rank has no dimension to name; nothing below needs it for a single process
+    world_mesh = parallel_dims.build_mesh(device_type="cuda") if world_size > 1 else None
+    if parallel_dims.dp_enabled:
+        dp_mesh = world_mesh["dp"]
+        dp_degree, dp_rank = dp_mesh.size(), dp_mesh.get_local_rank()
+    else:
+        dp_degree, dp_rank = 1, 0
+
+    initialize_sequence_parallel_state_v2(parallel_dims, world_mesh)
+    prepare_vae_parallel_group(args, device)
+
+    if rank == 0 and args.output_dir is not None:
+        os.makedirs(args.output_dir, exist_ok=True)
+
+    # sync output_dir over all ranks
+    if args.output_dir is not None:
+        obj_list = [args.output_dir]
+        dist.broadcast_object_list(obj_list, src=0)
+        args.output_dir = obj_list[0]
+
+    logger = setup_logger(args.output_dir)
+    logger.info(f"--> args {args}")
+    if inference_only:
+        logger.info("Inference-only DiT checkpoint. Skipping FSDP and replicating the DiT on each rank.")
+    logger.info(f"Attention backend resolved to {args.resolved_attention_backend} (requested {args.attention_backend})")
+    logger.info(f"dp_degree, dp_rank: {dp_degree, dp_rank}")
+    # Parse the prompt inputs before the weights load, so a mixed i2v / t2v CSV, a missing input image or a
+    # too short i2v video fails in seconds.
+    inputs = _load_prompt_inputs(args, logger, dp_degree, dp_rank)
+
+    cpu = torch.device("cpu")
+    load_device = cpu if args.enable_offloading else device
+    args.streaming_config = _streaming_config(args)
+    factor_kwargs = dict(device=load_device, dtype=PRECISION_TO_TYPE[args.master_weight_type],
+                         streaming_config=args.streaming_config)
+
+    def build_transformer():
+        logger.info(f"--> loading model from {args.dit_weight}")
+        if use_fsdp:
+            model = build_meta_transformer(args.model_type, factor_kwargs)
+            # Keep autocast from caching BF16 copies of the unsharded FP32 weights.
+            model.requires_grad_(False)
+        else:
+            model = load_transformer(args.model_type, args.dit_weight, factor_kwargs, logger, by_block=staged)
+        model.kv_cache_manager.offload_to_cpu = args.enable_kv_cache_offload
+        model.prefetch_kv = args.consumer_tier != 8
+        if args.kv_placement == 'hybrid':
+            model.kv_cache_manager.gpu_prefix = model.full_history_block_num
+        if (not use_fsdp and args.sp_size == 1 and args.sampling_mode == "distilled"
+                and supports_inference_kernels(device)):
+            model.use_packed_attention = True
+            model.kv_cache_manager.reuse_slots = True
+        return model.eval()
+
+    model = None if staged else build_transformer()
+
+    # One seed per SP group (rank // sp_size is the group index). No timestep is drawn at inference -- the
+    # scheduler's fixed step list is used -- and each sample's noise comes from its own per-sample seed.
+    args.local_seed = args.global_seed + rank // args.sp_size
+    set_seed(args.local_seed)
+    random.seed(args.local_seed)
+    print(f"dp_rank: {dp_rank}, rank: {rank},  local_seed: {args.local_seed}")
+
+    sample_sizes = tuple(_sample_size(args, image) for image in inputs[6])
+    vae = None if staged else load_decode_vae(args, device, logger, load_device=load_device, sample_sizes=sample_sizes)
+    text_encoder, byt5_kwarg = _load_text_encoders(args, logger, staged)
+
+    group_options = None
+    if args.enable_group_offloading:
+        from diffusers.hooks import apply_group_offloading
+
+        group_options = dict(
+            onload_device=device, offload_device=cpu, offload_type="block_level", num_blocks_per_group=1,
+        )
+        stream_text = bool(args.consumer_tier) and policy.use_stream
+        apply_group_offloading(text_encoder.model, **group_options, use_stream=stream_text, low_cpu_mem_usage=stream_text)
+
+    pipeline = precomputed = None
+    if staged:
+        pipeline = _build_pipeline(args, device, None, text_encoder, None, byt5_kwarg)
+        del text_encoder, byt5_kwarg
+        precomputed = _preencode_inputs(args, pipeline, inputs, device, logger)
+        model = build_transformer()
+        pipeline.register_modules(transformer=model)
+
+    logger.info(f"  Total parameters = {sum(p.numel() for p in model.parameters()) / 1e6} M")
+    if use_fsdp:
+        fsdp_mesh = _shard_inference_models(args, model, text_encoder, parallel_dims, world_mesh, device, logger)
+    else:
+        _configure_transformer_placement(
+            args, model, pipeline, inputs, device, logger,
+            staged=staged, use_stream=policy.use_stream, group_options=group_options,
+        )
+        if not args.enable_offloading:
+            text_encoder.model.to(device)
     if not args.enable_offloading:
         byt5_kwarg["byt5_model"].to(device)
 
     print_sample_configuration(args, logger, model, world_size, local_rank, rank,
                                dp_degree, dp_rank)
 
-    # ============================= Start sample =============================
     if not staged:
         pipeline = _build_pipeline(args, device, vae, text_encoder, model, byt5_kwarg)
+        # Two-way shards alone occupy 16 GiB per rank. Release the encoders before the DiT all-gathers.
+        if use_fsdp and args.sampling_mode == "distilled" and fsdp_mesh.size(-1) <= 2:
+            del text_encoder, byt5_kwarg
+            precomputed = _preencode_inputs(args, pipeline, inputs, device, logger)
     elif not defer_vae:
-        pipeline.register_modules(vae=_load_decode_vae(args, device, logger, load_device=cpu))
-    pending = sample_validation(args, device, pipeline, logger, dp_degree, dp_rank, inputs, precomputed,
-                                defer_vae=defer_vae)
+        pipeline.register_modules(
+            vae=load_decode_vae(args, device, logger, load_device=cpu, sample_sizes=sample_sizes),
+        )
+    guard_rollout = defer_vae and args.consumer_tier == 8 and args.enable_kv_cache_offload
+    with rollout_memory_guard(device, enabled=guard_rollout):
+        pending = sample_validation(args, device, pipeline, logger, dp_degree, dp_rank, inputs, precomputed,
+                                    defer_vae=defer_vae)
     if staged:
         del pipeline, model, precomputed
         _release_stage()
-        if pending:
-            vae = _load_decode_vae(args, device, logger, load_device=device)
-            with torch.no_grad():
-                for latents, save_path in pending:
-                    _streaming_decode_and_save(args, vae, device, latents, save_path)
-                    logger.info(f"Saved distilled sample to {save_path}")
+        _run_staged_decode(args, device, logger, pending, sample_sizes)
     dist.barrier(device_ids=[local_rank])
 
     if get_sequence_parallel_state():

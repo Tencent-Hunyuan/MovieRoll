@@ -41,3 +41,18 @@ def save_videos_grid(videos: torch.Tensor, path: str, rescale=False, n_rows=1, f
 
     os.makedirs(os.path.dirname(path), exist_ok=True)
     imageio.mimsave(path, outputs, fps=fps)
+
+
+def save_sample(args, video, save_path, n_rows=1):
+    """Write one decoded sample according to --output-type (`latent` never reaches here)."""
+    # Replace the EXTENSION, never a substring: an output dir, csv name or index containing "mp4" would
+    # otherwise be rewritten too and the file would land somewhere else.
+    stem = os.path.splitext(str(save_path))[0]
+    if args.output_type == "pt":
+        torch.save(video, stem + ".pt")
+        return
+    if video.shape[2] > 1:
+        save_videos_grid(video, str(save_path), rescale=False, n_rows=n_rows, fps=args.video_fps)
+    else:
+        # single-frame output: an mp4 of one frame is useless, write the frame instead
+        torchvision.utils.save_image(video[0, :, 0], stem + ".png")

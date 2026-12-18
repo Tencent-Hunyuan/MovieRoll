@@ -28,7 +28,7 @@ Training (all windows of a sample in one forward):
   - ``full_history_parallel_attention``: clean cond chunks + noisy windows with full history.
   - ``sink_recent_parallel_attention``: each window sees only [sink, recent, self].
 Inference (one chunk per call, history from the KV cache):
-  - ``chunk_inference_attention``, plus ``block_wise_causal_attention_with_prefix`` for KV recompute.
+  - ``chunk_inference_attention``, plus ``kv_recompute_attention`` for clean prefix rebuilds.
 
 Image queries see the clean history, while the text queries of a block see only that block's [img, txt]. Ragged KV
 sets are packed with ``gather_concat`` and run through the varlen kernel; no explicit attention masks are
@@ -41,153 +41,44 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from movieroll.models.transformers.modules import attention_backends as _backends
+from movieroll.models.transformers.modules.attention_backends import (  # noqa: F401 (public re-exports)
+    ATTENTION_BACKENDS, EVENT_TRANSITION_DENSE_WINDOWS, SpargePolicy,
+    _attention, _attention_varlen, _quantized_attention,
+    resolve_attention_backend, set_attention_backend, sparge_policy,
+)
 from movieroll.models.transformers.modules.padding import prefix_pack, prefix_unpack
-from movieroll.utils.flash_attn_no_pad import fa3_output, flash_attn, is_flash_attn_no_pad_available
-
-_fa3_kernels = None
-_fa2_kernels = None
-
-
-def _load_fa3():
-    """Return (flash_attn_func, flash_attn_varlen_func) from FlashAttention-3, importing on first call."""
-    global _fa3_kernels
-    if _fa3_kernels is None:
-        try:
-            from flash_attn_interface import flash_attn_func as func
-            from flash_attn_interface import flash_attn_varlen_func as varlen_func
-        except Exception as e:
-            raise ImportError(
-                "attention backend 'fa3' needs FlashAttention-3 (flash_attn_interface), which requires a "
-                "Hopper GPU (sm90); install it as described in the README"
-            ) from e
-        _fa3_kernels = (func, varlen_func)
-    return _fa3_kernels
-
-def _load_fa2():
-    global _fa2_kernels
-    if _fa2_kernels is None:
-        try:
-            from flash_attn import flash_attn_func, flash_attn_varlen_func
-        except Exception as e:
-            raise ImportError("attention backend 'fa2' needs a working FlashAttention-2 installation") from e
-        _fa2_kernels = (flash_attn_func, flash_attn_varlen_func)
-    return _fa2_kernels
-
-
-ATTENTION_BACKENDS = ("auto", "fa3", "fa2", "sdpa", "sage")
-# Training callers that do not select a backend keep using FA3.
-_attention_backend = "fa3"
-
-
-@functools.lru_cache(maxsize=None)
-def _can_run_flash_attention(name, device):
-    """Check both streaming kernels on the selected GPU before we load model weights."""
-    try:
-        dense, varlen = _load_fa3() if name == "fa3" else _load_fa2()
-        with torch.cuda.device(device), torch.no_grad():
-            q = torch.zeros((1, 1, 1, 64), dtype=torch.bfloat16, device=device)
-            cu = torch.tensor([0, 1], dtype=torch.int32, device=device)
-            dense(q, q, q, causal=False)
-            packed = q.squeeze(0)
-            varlen(
-                packed, packed, packed, cu_seqlens_q=cu, cu_seqlens_k=cu,
-                max_seqlen_q=1, max_seqlen_k=1, causal=False,
-            )
-            torch.cuda.synchronize(device)
-    except Exception:
-        return False
-    return True
-
-
-def resolve_attention_backend(name):
-    """Resolve auto for the current CUDA device and validate explicit backends."""
-    if name not in ATTENTION_BACKENDS:
-        raise ValueError(f"attention backend must be one of {ATTENTION_BACKENDS}, got {name!r}")
-    if name == "auto":
-        if not torch.cuda.is_available():
-            return "sdpa"
-        device = torch.device("cuda", torch.cuda.current_device())
-        if torch.cuda.get_device_capability(device)[0] == 9 and _can_run_flash_attention("fa3", device):
-            return "fa3"
-        if _can_run_flash_attention("fa2", device):
-            return "fa2"
-        return "sdpa"
-    if name == "sage":
-        try:
-            import sageattention  # noqa: F401
-        except ImportError as e:
-            raise ImportError("--attention-backend sage needs the `sageattention` package (SageAttention 2)") from e
-    if name == "fa3":
-        _load_fa3()
-    if name == "fa2":
-        _load_fa2()
-    return name
-
-
-def set_attention_backend(name):
-    """Select a streaming attention backend and return its resolved name."""
-    global _attention_backend
-    _attention_backend = resolve_attention_backend(name)
-    return _attention_backend
-
-
-def _attention(query, key, value):
-    """Non-causal attention over ``[B, L, H, D]`` tensors."""
-    if _attention_backend == "sage":
-        from sageattention import sageattn
-        return sageattn(query, key, value, tensor_layout="NHD", is_causal=False)
-    if _attention_backend == "sdpa":
-        return F.scaled_dot_product_attention(
-            query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2), is_causal=False,
-        ).transpose(1, 2)
-    if _attention_backend == "fa2":
-        flash_attn_func, _ = _load_fa2()
-        return flash_attn_func(query, key, value, causal=False)
-    flash_attn_func_v3, _ = _load_fa3()
-    return fa3_output(flash_attn_func_v3(query, key, value, causal=False))
+from movieroll.utils.flash_attn_no_pad import flash_attn, is_flash_attn_no_pad_available
 
 
 def single_chunk_kv_recompute_attention(query, key, value):
     """Preserve the existing FA2 fast path for FA3 and Sage when FA2 is installed."""
-    if _attention_backend in ("fa3", "sage") and is_flash_attn_no_pad_available(query.device):
+    if _backends._attention_backend in ("fa3", "sage") and is_flash_attn_no_pad_available(query.device):
         return flash_attn(query, key, value, causal=False)
     return _attention(query, key, value)
 
 
-def _attention_varlen(query, key, value, *, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k):
-    """Non-causal attention over packed ``[total_tokens, H, D]`` sequences delimited by ``cu_seqlens_*``."""
-    if _attention_backend == "sage":
-        # SageAttention's own varlen entry is a Triton kernel, no faster than FlashAttention-3 on Hopper; its dense
-        # kernel is. Inference packs few sequences (one per prompt, or one per recomputed chunk): run them one by one.
-        from sageattention import sageattn
-        out = torch.empty_like(query)
-        bounds_q, bounds_k = cu_seqlens_q.tolist(), cu_seqlens_k.tolist()
-        for q0, q1, k0, k1 in zip(bounds_q, bounds_q[1:], bounds_k, bounds_k[1:]):
-            if q1 > q0:
-                out[q0:q1] = sageattn(
-                    query[None, q0:q1], key[None, k0:k1], value[None, k0:k1], tensor_layout="NHD", is_causal=False,
-                )[0]
-        return out
-    if _attention_backend == "sdpa":
-        bounds_q, bounds_k = cu_seqlens_q.tolist(), cu_seqlens_k.tolist()
-        parts = [
-            _attention(query[None, q0:q1], key[None, k0:k1], value[None, k0:k1])[0]
-            for q0, q1, k0, k1 in zip(bounds_q, bounds_q[1:], bounds_k, bounds_k[1:])
-            if q1 > q0
-        ]
-        return torch.cat(parts, dim=0) if parts else query[:0]
-    if _attention_backend == "fa2":
-        _, flash_attn_varlen_func = _load_fa2()
-        return flash_attn_varlen_func(
-            query, key, value, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, causal=False,
-        )
-    _, flash_attn_varlen_func_v3 = _load_fa3()
-    return fa3_output(flash_attn_varlen_func_v3(
-        query, key, value,
-        cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
-        max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k,
-        causal=False,
-    ))
+def kv_recompute_attention(query, key, value, chunk_sizes):
+    """Rebuild clean KV through each chunk's own prefix.
+
+    FlashAttention packs the prefixes. SDPA and quantized backends visit one prefix
+    at a time to avoid materializing quadratic copies of the history.
+    """
+    if len(chunk_sizes) <= 1:
+        return single_chunk_kv_recompute_attention(query, key, value)
+    if _quantized_attention() or _backends._attention_backend == "sdpa":
+        parts = []
+        start = 0
+        for size in chunk_sizes:
+            end = start + size
+            parts.append(_attention(query[:, start:end].contiguous(), key[:, :end].contiguous(),
+                                    value[:, :end].contiguous()))
+            start = end
+        return torch.cat(parts, dim=1)
+    return block_wise_causal_attention_with_prefix(
+        query, key, value, causal_prefix_key=key[:, :-chunk_sizes[-1]],
+        causal_prefix_value=value[:, :-chunk_sizes[-1]], block_sizes=chunk_sizes,
+    )
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1700,6 +1591,7 @@ def chunk_inference_attention(
     encoder_key=None,      # [B, text_len, H, D]
     encoder_value=None,    # [B, text_len, H, D]
     text_mask=None,   # [B, text_len]                   — prefix style: k leading True, then False
+    sparge=None,
 ):
     """Inference attention over a single chunk, where text does not see cond.
 
@@ -1720,9 +1612,8 @@ def chunk_inference_attention(
 
     # No text: Q = img, KV = [cond?, img]
     if not has_text:
-        return _attention(query, key, value)
+        return _attention(query, key, value, sparge=sparge)
 
-    # With text: whether to split depends on whether there is a cond
     text_len = encoder_query.shape[1]
     seqlen = chunk_size + text_len
 
@@ -1731,8 +1622,8 @@ def chunk_inference_attention(
     img_only_key = key[:, cond_len:]                              # [B, chunk_size, H, D]
     img_only_value = value[:, cond_len:]
 
-    # no cond: img/txt see the same KV → one merged attention
-    if cond_len == 0:
+    # Dense backends can merge image and text queries when both see the same KV.
+    if cond_len == 0 and not _quantized_attention():
         q_cat = torch.cat([query, encoder_query], dim=1)          # [B, C+S, H, D]
         k_cat = torch.cat([img_only_key, encoder_key], dim=1)
         v_cat = torch.cat([img_only_value, encoder_value], dim=1)
@@ -1756,16 +1647,15 @@ def chunk_inference_attention(
         )
         return prefix_unpack(out, valid_lens_list, B, seqlen)
 
-    # With cond, img_Q and txt_Q have different KV and take two attention calls: k_img is built by a single cat
-    # and k_txt is a contiguous copy of its suffix.
+    # Text queries exclude cached history, even when image queries use sparse attention.
     k_img = torch.cat([key, encoder_key], dim=1)                  # [B, (cond+C)+S, H, D]
     v_img = torch.cat([value, encoder_value], dim=1)
     k_txt = k_img[:, cond_len:].contiguous()                      # [B, C+S, H, D]
     v_txt = v_img[:, cond_len:].contiguous()
 
     if text_mask is None:
-        img_out = _attention(query, k_img, v_img)
-        txt_out = _attention(encoder_query, k_txt, v_txt)
+        img_out = _attention(query, k_img, v_img, text_valid=text_len, sparge=sparge)
+        txt_out = _attention(encoder_query, k_txt, v_txt, text_query=True)
     else:
         # with mask: 2× prefix_pack + varlen
         txt_valid = text_mask.sum(dim=-1, dtype=torch.int32)      # [B]
@@ -1784,7 +1674,7 @@ def chunk_inference_attention(
             prefix_pack(k_img, kv_valid_img_list),
             prefix_pack(v_img, kv_valid_img_list),
             cu_seqlens_q=cu_q_img, cu_seqlens_k=cu_kv_img,
-            max_seqlen_q=chunk_size, max_seqlen_k=max_valid_len_img_kv,
+            max_seqlen_q=chunk_size, max_seqlen_k=max_valid_len_img_kv, text_lengths=txt_valid_list, sparge=sparge,
         )
         img_out = img_out.reshape(B, chunk_size, num_heads, head_dim)
 
@@ -1801,7 +1691,7 @@ def chunk_inference_attention(
             prefix_pack(k_txt, kv_valid_txt_list),
             prefix_pack(v_txt, kv_valid_txt_list),
             cu_seqlens_q=cu_q_txt, cu_seqlens_k=cu_kv_txt,
-            max_seqlen_q=max_valid_len_txt_q, max_seqlen_k=max_valid_len_txt_kv,
+            max_seqlen_q=max_valid_len_txt_q, max_seqlen_k=max_valid_len_txt_kv, text_query=True,
         )
         txt_out = prefix_unpack(txt_out, txt_valid_list, B, text_len)
 

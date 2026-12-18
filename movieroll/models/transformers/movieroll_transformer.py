@@ -41,12 +41,14 @@ from diffusers.configuration_utils import ConfigMixin, register_to_config
 from movieroll.commons.streaming_config import StreamingConfig
 from movieroll.models.transformers.modules.activation_layers import get_activation_layer
 from movieroll.models.transformers.modules.attention import parallel_attention
+from movieroll.models.transformers.modules.attention_backends import sparge_policy
 from movieroll.models.transformers.modules.byt5_mapper import ByT5Mapper
 from movieroll.models.transformers.modules.embed_layers import PatchEmbed, TimestepEmbedder, reorder_txt_token
 from movieroll.models.transformers.modules.kv_cache import KVCacheManager
 from movieroll.models.transformers.modules.mlp_layers import MLP, FinalLayer, unpatchify
 from movieroll.models.transformers.modules.modulate_layers import ModulateDiT, apply_gate, modulate
 from movieroll.models.transformers.modules.norm_layers import get_norm_layer
+from movieroll.models.transformers.modules.packed_inference import forward_packed_block, prepare_packed_context
 from movieroll.models.transformers.modules.rope import RoPEResampler
 from movieroll.models.transformers.modules.streaming_utils import safe_get_rank
 from movieroll.models.transformers.modules.token_refiner import SingleTokenRefiner
@@ -380,6 +382,7 @@ class MMDoubleStreamBlock(nn.Module):
             kv_cache=kv_cache,
             return_kv=return_kv,
             need_txt_compute=need_txt_compute,
+            sparge=attn_param.get("sparge"),
             cond_padding_info_dict=cond_padding_info_dict,
             img_padding_info_dict=img_padding_info_dict,
         )
@@ -441,6 +444,7 @@ class MMDoubleStreamBlock(nn.Module):
         )
 
         img_q, img_k, img_v = self.img_attn_qkv(img_modulated).unflatten(-1, (3, self.heads_num, -1)).unbind(2)
+        del img_modulated
         img_q = self.img_attn_q_norm(img_q).to(img_v)
         img_k = self.img_attn_k_norm(img_k).to(img_v)
 
@@ -457,7 +461,10 @@ class MMDoubleStreamBlock(nn.Module):
             img_padding_info_dict=img_padding_info_dict,
         )
 
+        # Release full-history QKV before allocating the expanded MLP activations.
+        del img_q, img_k, img_v
         img = img + apply_gate(self.img_attn_proj(attn), gate=img_mod1_gate, thw=thw)
+        del attn
         img = img + apply_gate(
             self.img_mlp(
                 modulate(
@@ -488,6 +495,8 @@ class MMDoubleStreamBlock(nn.Module):
         img_padding_info_dict=None,
         kv_recompute=False,
         noisy_chunk_sizes=None,
+        packed_context=None,
+        last_block=False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # KV recompute goes through the block's __call__/forward so the FSDP all-gather hook fires
         if kv_recompute:
@@ -517,6 +526,11 @@ class MMDoubleStreamBlock(nn.Module):
                 img_padding_info_dict=img_padding_info_dict,
             )
         else:
+            if packed_context is not None and not self.training and not torch.is_grad_enabled():
+                return forward_packed_block(
+                    self, img, txt, packed_context, freqs_cis_q, freqs_cis_k,
+                    kv_cache, return_kv, last_block, attn_param.get("sparge"),
+                )
             output = self.forward_inference(
                 img,
                 txt,
@@ -570,6 +584,8 @@ class MovieRollDiffusionTransformer(ModelMixin, ConfigMixin):
         self.rope_theta = rope_theta
 
         self.mm_double_blocks_depth = mm_double_blocks_depth
+        self.use_packed_attention = False
+        self.register_buffer("adaln_basis", None)
         self.streaming_config = streaming_config
         if self.streaming_config is None:
             raise ValueError("streaming_config is required for the streaming transformer")
@@ -586,6 +602,7 @@ class MovieRollDiffusionTransformer(ModelMixin, ConfigMixin):
                   f"recent_chunks={self.recent_chunks}")
         self.rope_resampler = RoPEResampler(streaming_config=self.streaming_config)
         self.kv_cache_manager = KVCacheManager(streaming_config=self.streaming_config)
+        self.prefetch_kv = True
         self._kv_prefetch_stream = None
 
         self.byt5_in = ByT5Mapper(
@@ -651,6 +668,13 @@ class MovieRollDiffusionTransformer(ModelMixin, ConfigMixin):
         self.cond_type_embedding = nn.Embedding(3, self.hidden_size)
         self.cond_type_embedding.weight.data.fill_(0)
 
+    def _block_vec(self, vec):
+        """Folded blocks consume shared post-SiLU coordinates. The final layer still needs raw vec."""
+        if vec is None or self.adaln_basis is None:
+            return vec
+        with torch.autocast(device_type=vec.device.type, enabled=False):
+            return nn.functional.linear(nn.functional.silu(vec).float(), self.adaln_basis.float()).to(vec.dtype)
+
     def _prefetch_kv(self, batch_size, device):
         """Alternate two staging buffers, reusing each only after its block finishes."""
         if self._kv_prefetch_stream is None or self._kv_prefetch_stream.device != device:
@@ -660,7 +684,7 @@ class MovieRollDiffusionTransformer(ModelMixin, ConfigMixin):
 
         def fetch(index, buffers):
             name = f"double_block_{index+1}"
-            cache = self.kv_cache_manager.get_kv_cache(name, 1)
+            cache = self.kv_cache_manager.get_kv_cache(name, 1, prefetch_stream=prefetch_stream)
             if cache is None:
                 return None
             with torch.cuda.stream(prefetch_stream):
@@ -710,6 +734,7 @@ class MovieRollDiffusionTransformer(ModelMixin, ConfigMixin):
         kv_recompute=False,
         recompute_chunk_sizes=None,
         training: Optional[bool] = None,
+        event_transition=False,
     ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
         """Predict the velocity of the noisy latent windows, conditioned on the clean history and the text.
 
@@ -737,6 +762,8 @@ class MovieRollDiffusionTransformer(ModelMixin, ConfigMixin):
             training = torch.is_grad_enabled()
         else:
             training = bool(training)
+        if training and self.adaln_basis is not None:
+            raise RuntimeError("Folded AdaLN checkpoints are inference-only. Use unfolded weights for training.")
         # KV recompute entry: goes through the model's __call__/forward so the root FSDP all-gather hook fires
         if kv_recompute:
             return self._forward_kv_recompute(hidden_states, recompute_chunk_sizes)
@@ -800,6 +827,8 @@ class MovieRollDiffusionTransformer(ModelMixin, ConfigMixin):
         else:
             # at inference the cond frame count comes from the KV cache manager
             kv_cache_frame_indices = self.kv_cache_manager.get_kv_cache_frame_indices()
+            sink_tokens = sum(end - start for start, end in kv_cache_frame_indices[:self.sink_chunks]) * th * tw
+            chunk_tokens = self.streaming_config.chunk_size * th * tw
             cond_latents_num_frames = self.kv_cache_manager.get_cached_cond_latents_num_frames()
             if cond_latents_num_frames > current_frame_index:
                 raise ValueError(f"cond_latents_num_frames {cond_latents_num_frames} should be less than or equal to current_frame_index {current_frame_index}")
@@ -976,8 +1005,13 @@ class MovieRollDiffusionTransformer(ModelMixin, ConfigMixin):
         sink_recent_inference_attn_mode = 'chunk_inference_attention'
 
         # --------------------- Pass through DiT blocks ------------------------
+        block_vec = self._block_vec(vec)
+        vec_txt = self._block_vec(vec_txt)
+        packed = None
+        if not training and self.use_packed_attention:
+            packed = prepare_packed_context(self, img, block_vec, txt, vec_txt, text_mask)
         prefetch = None
-        if not training and self.kv_cache_manager.offload_to_cpu and img.is_cuda:
+        if not training and self.prefetch_kv and self.kv_cache_manager.offload_to_cpu and img.is_cuda:
             prefetch = self._prefetch_kv(bs, img.device)
         for index, block in enumerate(self.double_blocks):
             name = f"double_block_{index+1}"
@@ -1021,15 +1055,22 @@ class MovieRollDiffusionTransformer(ModelMixin, ConfigMixin):
             # None while the layer's cache holds no data; forward_training ignores the argument either way
             kv_cache = next(prefetch) if prefetch is not None else self.kv_cache_manager.get_kv_cache(name, bs)
 
+            attn_param = dict(self.attn_param)  # per-call snapshot, see above
+            if not training and not return_kv:
+                attn_param["sparge"] = sparge_policy(
+                    index, len(self.double_blocks), self.full_history_block_num, sink_tokens, chunk_tokens, event_transition,
+                )
             double_block_output = block(
-                img=img, txt=txt, vec=vec, vec_txt=vec_txt,
+                img=img, txt=txt, vec=vec if training else block_vec, vec_txt=vec_txt,
                 freqs_cis_q=freqs_cis_q, freqs_cis_k=freqs_cis_k,
                 text_mask=text_mask,
-                attn_param=dict(self.attn_param),  # per-call snapshot, see above
+                attn_param=attn_param,
                 training=training,
                 attn_mode=attn_mode,
                 return_kv=return_kv,
                 kv_cache=kv_cache,
+                packed_context=packed,
+                last_block=index == len(self.double_blocks) - 1,
                 cond_img_seq_len=cond_img_seq_len,
                 cond_latents_num_frames=cond_latents_num_frames,
                 cond_padding_info_dict=cond_padding_info_dict,
@@ -1178,6 +1219,9 @@ class MovieRollDiffusionTransformer(ModelMixin, ConfigMixin):
         # rebuilt from THIS hidden_states: context noise may have re-sampled the sink, so an old sink-recent
         # cache would correspond to a different version of the input than the full-history one.
         self.kv_cache_manager.soft_clear()
+        # CPU KV prefetch buffers are idle during a rebuild. Return their pages to the compute stream.
+        if self.kv_cache_manager.offload_to_cpu and hidden_states.is_cuda:
+            torch.cuda.empty_cache()
 
         device = hidden_states.device
         bs, _, ot, oh, ow = hidden_states.shape
@@ -1214,7 +1258,7 @@ class MovieRollDiffusionTransformer(ModelMixin, ConfigMixin):
         )
 
         zero_t = torch.zeros(bs * tt, device=device, dtype=hidden_states.dtype)
-        vec = self.time_in(zero_t)
+        vec = self._block_vec(self.time_in(zero_t))
         vec = rearrange(vec, '(b n) d -> b n d', b=bs)
 
         attn_param = dict(self.attn_param)
@@ -1258,6 +1302,7 @@ class MovieRollDiffusionTransformer(ModelMixin, ConfigMixin):
             self.kv_cache_manager.replace_kv_cache(
                 name, kv_cache[0], kv_cache[1], new_frame_indices
             )
+            del kv_cache
 
         # The sink-recent blocks keep only the sink + recent of THIS pass through the full-history blocks, so
         # both block groups end up corresponding to exactly the same input.
@@ -1333,7 +1378,7 @@ class MovieRollDiffusionTransformer(ModelMixin, ConfigMixin):
         zero_t = torch.zeros(
             bs * sink_recent_total_frames, device=device, dtype=sink_recent_img.dtype
         )
-        sink_recent_vec = rearrange(self.time_in(zero_t), '(b n) d -> b n d', b=bs)
+        sink_recent_vec = rearrange(self._block_vec(self.time_in(zero_t)), '(b n) d -> b n d', b=bs)
 
         sink_recent_attn_param = dict(self.attn_param)
         sink_recent_attn_param['thw'] = [sink_recent_total_frames, th, tw]
@@ -1368,6 +1413,7 @@ class MovieRollDiffusionTransformer(ModelMixin, ConfigMixin):
             self.kv_cache_manager.replace_kv_cache(
                 name, kv_cache[0], kv_cache[1], sink_recent_frame_indices
             )
+            del kv_cache
 
     def params_count(self):
         counts = {

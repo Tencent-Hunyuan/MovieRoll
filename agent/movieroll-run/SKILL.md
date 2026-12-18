@@ -17,6 +17,7 @@ A Chinese version of this document is `SKILL_CN.md`; the `references/` files are
 | `movieroll/scripts/launch/*.sh` | the launcher for each training stage |
 | `movieroll/configs/` | `sft/`, `stage2_ode.yaml`, `stage3_dmd_rolling{,_acs}.yaml`, `models/` |
 | `movieroll/scripts/encode_latents.py` | raw clips → the pre-encoded latents SFT trains on |
+| `movieroll/scripts/quantize_int8.py` | one-time CPU offline INT8 W8A8 + AdaLN-128 quantization (inference-only) |
 
 Read `references/inference.md` before an inference task and `references/training.md` before a training task.
 They hold the field-by-field contracts, the invariants and the failure tables; this file is the procedure.
@@ -78,11 +79,23 @@ torchrun --nproc_per_node=8 generate_movieroll.py \
   --model ckpts/movieroll/distilled/t2v --sp-size 8 \
   --prompt "..." --output-dir ./outputs
 
-# Single consumer GPU (>= 12 GB VRAM, MovieRoll-Distilled T2V/I2V, up to 1 min):
-# --vram-mode auto detects 16gb / 24gb / 32gb / off automatically; add --stream-playback for on-the-fly MP4 output
+# Single consumer GPU (>= 8 GB VRAM, MovieRoll-Distilled T2V/I2V, up to 1 min):
+# --vram-mode auto detects 8gb / 12gb / 16gb / 24gb / 32gb / off automatically.
+# BF16 works out of the box (16–32 GB recommended); --stream-playback requires >= 12 GB VRAM.
 python generate_movieroll.py \
   --model ckpts/movieroll/distilled/t2v --sp-size 1 \
   --prompt "..." --output-dir ./outputs
+
+# Fastest / 8 GB consumer GPU path (download pre-quantized distilled/{t2v,i2v}-int8 from HF/ModelScope, or quantize once on CPU):
+python -m movieroll.scripts.quantize_int8 \
+  --input ckpts/movieroll/distilled/t2v \
+  --output ckpts/movieroll/distilled/t2v-int8 --device cpu --adaln-rank 128
+
+python generate_movieroll.py \
+  --model ckpts/movieroll/distilled/t2v-int8 --sp-size 1 \
+  --prompt "..." --video-length 1441 --vram-mode auto \
+  --attention-backend sparge --sparge-mode stable --vae-conv-mode auto \
+  --output-dir ./outputs
 ```
 
 Image-to-video takes the image-to-video model folder and the first frame (`--input-image`, or an `input_image`
@@ -135,7 +148,10 @@ without having seen the file appear.
    grid.
 6. **Do not invent flags or fields.** Every validator rejects unknown keys by name. If something seems missing,
    read the parser or the config dataclass rather than guessing a name.
-7. This repository ships no tests. If the user asks for a test run, the checks available are the validators,
+7. **INT8 / AdaLN-folded checkpoints are inference-only.** Every training stage refuses them upfront via
+   `validate_training_checkpoint`; always start or resume training from standard BF16/FP32 weights. Runtime
+   requires PyTorch >= 2.10 and torchvision >= 0.25.
+8. This repository ships no tests. If the user asks for a test run, the checks available are the validators,
    `dry_run`, and a short real run.
 
 ## Working loop

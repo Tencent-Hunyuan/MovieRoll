@@ -1,5 +1,5 @@
 tqdm==4.67.1
-torch>=2.6.0
+torch>=2.10.0
 einops==0.8.0
 loguru==0.7.3
 numpy==1.26.4
@@ -9,10 +9,11 @@ imageio-ffmpeg==0.6.0
 omegaconf>=2.3.0
 diffusers==0.35.0
 safetensors>=0.5.3
-torchvision>=0.21.0
+torchvision>=0.25.0
 huggingface_hub[cli]==0.34.0
 transformers[accelerate,tiktoken]==4.57.1
 wheel
 psutil
+packaging
 setuptools
 modelscope

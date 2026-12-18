@@ -693,6 +693,7 @@ class ODERegressionMainTrainer:
                 str(checkpoint_path),
                 {"device": None, "dtype": self.dtype, "streaming_config": streaming_config},
                 logger,
+                allow_inference_only=False,
             )
             # Load-bearing: with patch_size [1,1,1] the FinalLayer list branch builds its Linear without
             # the factory kwargs, so this is what puts `final_layer.linear` in the model dtype.
@@ -976,6 +977,9 @@ class ODERegressionMainTrainer:
                 f"Stage2 checkpoint payload is incomplete: {missing}"
             )
 
+        from movieroll.utils.load import validate_training_checkpoint
+
+        validate_training_checkpoint(student_ckpt_path)
         training_state = torch.load(
             state_ckpt_path, map_location="cpu", weights_only=False
         )

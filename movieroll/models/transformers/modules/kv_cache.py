@@ -22,18 +22,15 @@ import torch
 from movieroll.commons.streaming_config import StreamingConfig
 from movieroll.models.transformers.modules.streaming_utils import safe_get_rank
 
+
 class KVCacheManager:
-    """KV cache manager that keeps one merged tensor per layer.
+    """Keep one merged key/value pair and a list of frame ranges per layer.
 
-    Storage:
-      _merged_cache[name] = (merged_k, merged_v) | None
-      kv_cache_frame_indices[name] = [(start, end), ...]
-
-    `update_kv_cache` concatenates new chunks onto the merged tensors; nothing is ever popped (the cache keeps the
-    full clean history). The sink-recent layers of HieraKV are trimmed back to the sink chunk with
-    `trim_to_sink`, and KV recompute rebuilds the cache through `soft_clear` + `replace_kv_cache`. `get_kv_cache`
-    returns the merged tensors as they are, or a zero-copy `expand` when one cached batch element serves several
-    CFG branches; a cached batch size other than 1 falls back to `repeat`, which copies.
+    Training and full-history GPU layers concatenate chunks. Inference can reuse
+    GPU slots for sink-recent layers or stream updates into pinned CPU slots.
+    Readers wait for pending D2H copies before using or prefetching the history.
+    Trimming keeps the sink prefix. Recompute replaces each layer after a soft clear.
+    A single cached sample expands without a copy for both CFG branches.
     """
 
     def __init__(self, streaming_config: StreamingConfig, offload_to_cpu: bool = False):
@@ -43,6 +40,9 @@ class KVCacheManager:
         self.history_frames = None
         self.full_history_block_num = streaming_config.full_history_block_num
         self._slots = {}
+        self.reuse_slots = False
+        self._write_stream = None
+        self._ready = {}
         self.chunk_size = streaming_config.chunk_size
         self._merged_cache = {}
         self.kv_cache_frame_indices = {}
@@ -64,7 +64,7 @@ class KVCacheManager:
         self.first_layer_name = name_list[0]
         self._gpu_layers = set(name_list[:self.gpu_prefix])
         self._history_layers = set(name_list[:self.full_history_block_num])
-        self._slots.clear()
+        self._clear_slots()
         self._merged_cache = dict.fromkeys(name_list)
         self.kv_cache_frame_indices = {name: [] for name in name_list}
         self.height, self.width = hw
@@ -72,8 +72,14 @@ class KVCacheManager:
         if self.verbose and safe_get_rank() == 0:
             print("KVCacheManager initialized")
 
-    def clear_kv_cache(self):
+    def _clear_slots(self):
+        if self._write_stream is not None:
+            self._write_stream.synchronize()
+        self._ready.clear()
         self._slots.clear()
+
+    def clear_kv_cache(self):
+        self._clear_slots()
         self.first_layer_name = None
         self._merged_cache = {}
         self.kv_cache_frame_indices = {}
@@ -82,9 +88,23 @@ class KVCacheManager:
         if self.verbose and safe_get_rank() == 0:
             print(f"KVCacheManager cleared, is_init: {self.is_init}, kv_cache_frame_indices: {self.kv_cache_frame_indices}")
 
+    def _sync_ready(self, name, stream=None):
+        """Wait for this layer's D2H copy on the host or enqueue a dependency on the prefetch stream."""
+        event = self._ready.get(name)
+        if event is None:
+            return
+        if stream is None:
+            event.synchronize()
+        else:
+            stream.wait_event(event)
+
     def _store(self, name, key, value, previous=None):
+        """Concatenate regular KV, reuse local GPU slots, or stream history into pinned CPU slots."""
         pair = tuple(tensor.contiguous().to(dtype=self.kv_cache_save_dtype) for tensor in (key, value))
-        if not self.offload_to_cpu or name in self._gpu_layers:
+        host = self.offload_to_cpu and name not in self._gpu_layers
+        reuse = self.reuse_slots and key.is_cuda and not torch.is_grad_enabled()
+        # Training needs the autograd graph. Full-history GPU layers also grow by concatenation.
+        if not host and (not reuse or name in self._history_layers):
             return pair if previous is None else tuple(torch.cat(parts, dim=1) for parts in zip(previous, pair))
 
         prefix = 0 if previous is None else previous[0].shape[1]
@@ -94,13 +114,29 @@ class KVCacheManager:
             frames = self.history_frames if name in self._history_layers else 2 * self.chunk_size + 1
             capacity = max(length, (frames or 0) * self.height * self.width)
             shape = (key.shape[0], capacity, *key.shape[2:])
-            slots = tuple(torch.empty(shape, dtype=tensor.dtype, device='cpu', pin_memory=True) for tensor in pair)
+            slots = tuple(torch.empty(shape, dtype=t.dtype, device='cpu' if host else key.device,
+                                      pin_memory=host) for t in pair)
             if previous is not None:
+                self._sync_ready(name)
                 for slot, old in zip(slots, previous):
                     slot[:, :prefix].copy_(old)
             self._slots[name] = slots
-        for slot, tensor in zip(slots, pair):
-            slot[:, prefix:length].copy_(tensor.detach())
+        if host and reuse:
+            if self._write_stream is None or self._write_stream.device != key.device:
+                self._write_stream = torch.cuda.Stream(device=key.device)
+            # This block consumed its previous prefetch on the current stream.
+            # Do not overwrite pinned history until that read and the producer finish.
+            stream = self._write_stream
+            stream.wait_stream(torch.cuda.current_stream(key.device))
+            with torch.cuda.stream(stream):
+                for slot, tensor in zip(slots, pair):
+                    slot[:, prefix:length].copy_(tensor, non_blocking=True)
+                    tensor.record_stream(stream)
+                self._ready[name] = stream.record_event()
+        else:
+            # GPU slots and synchronous host offload use the caller's stream.
+            for slot, tensor in zip(slots, pair):
+                slot[:, prefix:length].copy_(tensor.detach())
         return tuple(slot[:, :length] for slot in slots)
 
     def _update(self, name, new_k, new_v, start_index, end_index):
@@ -132,7 +168,7 @@ class KVCacheManager:
         merged = self._merged_cache.get(name)
         if merged is not None:
             sink = tuple(tensor[:, :keep_tokens] for tensor in merged)
-            self._merged_cache[name] = sink if self.offload_to_cpu else tuple(tensor.clone() for tensor in sink)
+            self._merged_cache[name] = sink if name in self._slots else tuple(tensor.clone() for tensor in sink)
 
     def update_kv_cache(self, name, new_k, new_v, start_index, end_index):
         assert self.is_init, "KVCacheManager is not initialized, call init_kv_cache first"
@@ -151,8 +187,9 @@ class KVCacheManager:
             print(f"after update, kv_cache_frame_indices[{name}]: {self.kv_cache_frame_indices[name]}, "
                   f"{kv_cache_info}")
 
-    def get_kv_cache(self, name, current_batch_size: int = 1):
+    def get_kv_cache(self, name, current_batch_size: int = 1, *, prefetch_stream=None):
         """Merged KV cache of a layer: the internal tensors, broadcast to `current_batch_size` if needed."""
+        self._sync_ready(name, prefetch_stream)
         return self.broadcast_kv_cache(self._merged_cache.get(name), current_batch_size)
 
     @staticmethod
@@ -216,4 +253,6 @@ class KVCacheManager:
         if new_k.shape != new_v.shape:
             raise ValueError(f"new_k shape {new_k.shape} must match new_v shape {new_v.shape}")
         self._merged_cache[name] = self._store(name, new_k, new_v)
+        # Bound pending device-to-host copies across all layers during a rebuild.
+        self._sync_ready(name)
         self.kv_cache_frame_indices[name] = list(new_frame_indices)

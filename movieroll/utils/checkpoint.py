@@ -36,7 +36,7 @@ import pickle as pkl
 
 import torch
 import torch.distributed as dist
-from safetensors.torch import load_file, save_file
+from safetensors.torch import save_file
 
 from movieroll.utils.torch_utils import count_failed_ranks
 
@@ -156,31 +156,21 @@ def save_checkpoint_without_optim(transformer, rank, output_dir, scalar_states, 
             pkl.dump(scalar_states_list, f)
 
         config_dict = dict(transformer.config)
-        if "dtype" in config_dict:
-            # the build dtype is a torch.dtype and is not JSON serialisable
-            del config_dict["dtype"]
+        # Device and dtype describe this run's allocation, not the saved architecture.
+        config_dict.pop("device", None)
+        config_dict.pop("dtype", None)
         config_path = os.path.join(save_dir, "config.json")
         with open(config_path, "w") as f:
             json.dump(config_dict, f, indent=4)
 
 
-def resume_training(model, checkpoint_dir):
-    """Load an SFT checkpoint into `model` and return it with the raw scalar-state list.
+def resume_training(model, checkpoint_dir, *, target_device=None):
+    """Resume the live SFT model from EMA weights and return the saved per-rank scalar states."""
+    from movieroll.utils.load import load_hunyuan_state_dict
 
-    Must be called BEFORE the model is FSDP-wrapped: the load is a plain local one into unsharded fp32
-    parameters, which is also what lets the double-stream q/k/v -> qkv merge hook fire. The weights read are
-    the EMA ones, deliberately: the same directory also holds the live ones, and EMA training is always on,
-    so the EMA weights are the ones worth continuing from. The returned list holds one entry per rank of the run that wrote it, which
-    `ScalarStates.from_pretrained` reads at any world size, so it stays a list rather than a dict.
-    """
-    weight_name = "ema_diffusion_pytorch_model.safetensors"
-    weight_path = os.path.join(checkpoint_dir, weight_name)
+    weight_path = os.path.join(checkpoint_dir, "ema_diffusion_pytorch_model.safetensors")
     scalar_states_path = os.path.join(checkpoint_dir, "scalar_states.pkl")
-
-    data = load_file(weight_path)
-    model_weights = {k: v for k, v in data.items() if k != "__metadata__"}
-
-    model.load_state_dict(model_weights, strict=True)
+    load_hunyuan_state_dict(model, weight_path, logger, target_device=target_device, allow_inference_only=False)
 
     with open(scalar_states_path, "rb") as f:
         scalar_states_list = pkl.load(f)

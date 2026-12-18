@@ -22,6 +22,14 @@ C_SCALE = 1_000_000_000_000_000
 
 # Name of the only transformer configuration (MODEL_CONFIG key and `model_type` value of the training configs).
 MODEL_TYPE = "MovieRoll-16164-MMDiT"
+INT8_QUANTIZATION = "int8_rowwise_w8a8"
+
+DISTILLED_480P_SIZE = (480, 864)
+DISTILLED_54_SPEC = (2048, 16, 54)  # hidden size, heads, blocks
+_VAE_SPATIAL_COMPRESSION = 16
+DISTILLED_TOKENS_PER_FRAME = (
+    (DISTILLED_480P_SIZE[0] // _VAE_SPATIAL_COMPRESSION) * (DISTILLED_480P_SIZE[1] // _VAE_SPATIAL_COMPRESSION)
+)
 
 # The flow-matching timestep range: t = sigma * NUM_TRAIN_TIMESTEPS. The transformer's timestep embedding was trained
 # on t in [0, NUM_TRAIN_TIMESTEPS], so every scheduler, loss and validator uses this one value.

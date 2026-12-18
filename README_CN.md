@@ -33,7 +33,8 @@ https://github.com/user-attachments/assets/2d4287cd-ae78-4870-8cd9-fec0edb21ecf
 
 ## 🔥 最新动态！
 
-- **[2026.12.14]** 🎉 正式支持消费级显卡运行 `MovieRoll-Distilled`（T2V & I2V）！**最低 12 GB 显存即可运行**（实测峰值显存仅 ~9.9 GiB，支持 1 分钟 / 1,441 帧 864×480 @ 24 fps 长视频生成），支持按显存自动分档（`--vram-mode auto|16gb|24gb|32gb|off`）、分阶段低内存加载（主机内存 < 30 GiB）及 `FA3 → FA2 → SDPA` 注意力后端自动回退。
+- **[2026.12.18]** ⚡ `MovieRoll-Distilled` 推理大幅提速并支持最低 **8 GB 显存**生成完整 1 分钟（1,441 帧，864×480 @ 24 fps）T2V / I2V 视频：引入 BF16 融合快路径与双槽异步卸载、离线 INT8 W8A8 + AdaLN-128 量化权重（已同步上传至 Hugging Face 与魔搭社区 ModelScope）、SpargeAttn 结构化稀疏注意力（`--sparge-mode stable`）及无分块融合 FP8/FP16 流式 VAE。单卡 RTX 5090 生成 1 分钟视频从全无损基线（BF16 + SDPA/FA2 + FP16 VAE）的 **553.9 s** 降至 **170.2 s**（**3.25×**），在 `8gb` 档无空间分块实测峰值仅 **7.13 GiB**（**217.4 s**，**2.55×**）。本轮推理优化的探索与迭代得益于 [ResearchBoost-Agent (RBA)](https://github.com/DAGroup-PKU/ResearchBoost-Agent) 的贡献。详见[快速与 8 GB 推理示例](#int8-8gb)。
+- **[2026.12.14]** 🎉 支持消费级 GPU 运行 `MovieRoll-Distilled`（T2V & I2V），内置显存自动分档、分阶段低内存加载与 `FA3 → FA2 → SDPA` 注意力自动回退。
 - **[2026.11.16]** 🚀 Day-0 支持 [SGLang Diffusion](./sglang_movieroll/README_CN.md) 和 [vLLM-Omni](./vllm_omni_movieroll/README_CN.md)。
 - **[2026.11.16]** 🎉 MovieRoll 代码正式开源！
 
@@ -44,10 +45,10 @@ https://github.com/user-attachments/assets/2d4287cd-ae78-4870-8cd9-fec0edb21ecf
 - [x] 发布训练与推理代码
 - [x] 发布模型权重
 - [x] 支持 SGLang 和 vLLM-Omni
-- [x] 支持消费级 GPU（RTX 5090 / 4090 / 4070 Ti 等，`MovieRoll-Distilled` 最低 **12 GB 显存**即可运行并支持 1 分钟长视频生成）
+- [x] 支持消费级 GPU（RTX 5090 / 4090 / 4070 Ti 等，`MovieRoll-Distilled` 最低 **8 GB 显存**即可运行并支持 1 分钟长视频生成）
 - [ ] 支持 Gradio
-- [ ] 优化推理效率
-- [x] 支持在线播放模式：边生成、边解码并输出视频（原生推理已支持 `--stream-playback`）
+- [x] 优化推理效率（BF16 融合快路径、离线 INT8 + AdaLN-128 折叠、SpargeAttn `stable` 稀疏注意力、无分块融合流式 VAE）
+- [x] 支持在线播放模式（至少 12 GB 显存）：边生成、边解码并输出视频（原生推理已支持 `--stream-playback`）
 
 <a id="overview"></a>
 
@@ -72,6 +73,8 @@ MovieRoll 是一个从 Base 到少步数 Distilled 模型的长视频生成框�
 | MovieRoll-Base | T2V（文生视频）、I2V（图生视频） | 480p（任意宽高比） | 50 | AnnealCFG | [HuggingFace](https://huggingface.co/yunyangge/MovieRoll/tree/main/base)/[ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
 | MovieRoll-Distilled（T2V） | T2V（文生视频） | 480 × 864 / 864 × 480 | 5 | 不使用 CFG | [HuggingFace](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/t2v)/[ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
 | MovieRoll-Distilled（I2V） | I2V（图生视频） | 480 × 864 / 864 × 480 | 5 | 不使用 CFG | [HuggingFace](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/i2v)/[ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
+| MovieRoll-Distilled（T2V，INT8） | T2V（仅供推理，INT8 + AdaLN-128） | 480 × 864 / 864 × 480 | 5 | 不使用 CFG | [HuggingFace](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/t2v-int8)/[ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
+| MovieRoll-Distilled（I2V，INT8） | I2V（仅供推理，INT8 + AdaLN-128） | 480 × 864 / 864 × 480 | 5 | 不使用 CFG | [HuggingFace](https://huggingface.co/yunyangge/MovieRoll/tree/main/distilled/i2v-int8)/[ModelScope](https://modelscope.cn/models/beihai123/MovieRoll) |
 
 <a id="setup"></a>
 
@@ -79,24 +82,36 @@ MovieRoll 是一个从 Base 到少步数 Distilled 模型的长视频生成框�
 
 ### 运行环境与 GPU 配置
 
-以下命令使用 Python 3.12、支持 CUDA 的 PyTorch 和已安装的 FlashAttention 内核。FlashAttention-3 从其 `hopper/` 目录编译，需要 Hopper（sm90）架构的 GPU（如 H100）；开始长视频生成前，请确认内核编译配置支持当前 GPU。安装完成后，以下命令均在仓库根目录执行。
+以下命令使用 Python 3.12、支持 CUDA 的 PyTorch >= 2.10、torchvision >= 0.25 和已安装的 FlashAttention 内核。FlashAttention-3 从其 `hopper/` 目录编译，需要 Hopper（sm90）架构的 GPU（如 H100）；开始长视频生成前，请确认内核编译配置支持当前 GPU。安装完成后，以下命令均在仓库根目录执行。
 
 | 启动配置 | 用途 | 参数 |
 |---|---|---|
 | 8 张 GPU | 可选的多卡推理 | `torchrun --nproc_per_node=8`；`--sp-size 8`、`--shard-world 8` |
-| 1 张 GPU（服务器） | 默认 Quick Start（Base 与 Distilled） | `python`；`--sp-size 1`；>= 48 GB 显存走全常驻路径 |
-| 1 张 GPU（消费级，>= 12 GB） | `MovieRoll-Distilled`（T2V & I2V，最长支持 1 分钟） | `python`；`--sp-size 1`；默认 `--vram-mode auto` 自动分档（或手动指定 `16gb` / `24gb` / `32gb`） |
+| 1 张 GPU（服务器） | 默认 Quick Start（Base 与 Distilled） | `python`；`--sp-size 1`；Distilled 自动模式在 36–48 GiB 显存下分阶段加载模型，超过 48 GiB 时模型全常驻 GPU |
+| 1 张 GPU（消费级，>= 8 GB） | `MovieRoll-Distilled`（T2V & I2V，最长支持 1 分钟） | `python`；`--sp-size 1`；默认 `--vram-mode auto` 自动分档（或手动指定 `8gb` / `12gb` / `16gb` / `24gb` / `32gb`） |
 
 使用其他 GPU 数量时，`--sp-size` 必须同时整除总卡数和模型的 16 个注意力头；启用 FSDP 时，`--shard-world` 也必须整除总卡数，并且是 `--sp-size` 的倍数。单进程推理不使用 FSDP。示例采用 BF16 transformer 计算。
 
-**消费级显卡支持（`MovieRoll-Distilled` T2V & I2V）：** 单卡 distilled 推理默认按显存自动选择最优低显存方案（`--vram-mode auto`），**最低 12 GB 显存即可零配置运行**（建议 32 GB 及以上系统内存），也支持通过 `--vram-mode {auto,16gb,24gb,32gb,off}` 手动指定档位：
+**消费级显卡（`MovieRoll-Distilled` T2V & I2V）：** 单卡蒸馏推理默认通过 `--vram-mode auto` 自动匹配显存档位，也可手动指定 `--vram-mode {auto,8gb,12gb,16gb,24gb,32gb,off}`（建议 32 GB 系统内存；8 GB 显卡推荐使用 INT8 AdaLN-128 权重）。
 
-| `--vram-mode` | 适用显卡 | 卸载 / KV / VAE 策略 | 实测峰值显存（864×480） |
-|---|---|---|---|
-| `16gb` | 12–16 GB 显卡（如 RTX 4070 Ti Super / 4080 / 5070 Ti / 5080 及 12 GB 显卡） | 同步逐块卸载、全 CPU KV、流式 VAE 空间分块 | **~9.8–9.9 GiB**（含 1 分钟 1,441 帧） |
-| `24gb` | 24 GB 显卡（如 RTX 4090 / 3090） | 异步流式逐块卸载、混合 KV（6 GPU + 48 CPU）、非分块 VAE | **~17.8–22 GiB** |
-| `32gb` | 32 GB 显卡（如 RTX 5090） | 异步流式逐块卸载、全 GPU KV、非分块 VAE | **~17.8–22 GiB** |
-| `off` | >= 48 GB 服务器卡（如 A100 / H100 / H200） | 全常驻 GPU 原路径 | 原始路径 |
+| `--vram-mode` | 适用显卡 | 推荐权重 | 卸载 / KV / VAE 策略 | 实测峰值显存（1 分钟 1,441 帧，864×480） |
+|---|---|---|---|---|
+| `8gb` | 8 GB | INT8 AdaLN-128 | 双槽异步块卸载，全 CPU KV，无分块低显存融合流式 VAE（不满足条件时回退空间分块） | **7.13 GiB**（INT8 + 稳定稀疏注意力） |
+| `12gb` / `16gb` | 12–16 GB（如 RTX 4070 Ti / 4080 / 5070 Ti / 5080） | BF16 或 INT8 | 前缀层常驻 + 双槽异步卸载，全 CPU KV，无分块融合流式 VAE（回退空间分块） | **~10–15 GiB**（视档位与精度而定） |
+| `24gb` | 24 GB（如 RTX 4090 / 3090） | BF16 或 INT8 | 前缀层常驻（INT8 AdaLN-128 全 54 层常驻）+ 异步卸载，混合 KV（6 GPU + 48 CPU），无分块融合 VAE | **~18–22 GiB** |
+| `32gb` | 32 GB（如 RTX 5090） | BF16 或 INT8 | 前缀层常驻（INT8 AdaLN-128 全 54 层常驻）+ 异步卸载，全 GPU KV，无分块融合 VAE | **~18–25 GiB** |
+| `off` | >= 48 GB（如 A100 / H100 / H200） | BF16 | 关闭预设，除非显式启用卸载，否则模型全常驻 GPU | 全常驻原生路径 |
+
+**单卡 RTX 5090 完整 1 分钟（1,441 帧，864×480 @ 24 fps）实测**（同条 prompt，热启动 DiT + 无分块流式 VAE + 写 MP4）：
+
+| 配置 | 精度路径（DiT / VAE） | `--vram-mode` | DiT | VAE + 写 MP4 | 总耗时 | 加速比 | 峰值显存 |
+|---|---|---|---:|---:|---:|---:|---:|
+| BF16 + SDPA + FP16 cuDNN VAE | 无损 / 无损 | `32gb` | 471.8 s | 82.2 s | **553.9 s** | 1.00× | 27.46 GiB |
+| BF16 + FA2 + FP16 cuDNN VAE | 无损 / 无损 | `32gb` | 469.4 s | 82.0 s | **551.4 s** | 1.00× | 27.46 GiB |
+| BF16 + SageAttention + FP8 VAE | BF16 权重 + Sage / FP8 | `32gb` | 318.1 s | 38.1 s | **356.3 s** | 1.55× | 17.37 GiB |
+| INT8 AdaLN-128 + SageAttention + FP8 VAE | INT8 + Sage / FP8 | `32gb` | 193.0 s | 36.1 s | **229.1 s** | 2.42× | 22.95 GiB |
+| INT8 AdaLN-128 + SpargeAttn（`stable`）+ FP8 VAE | INT8 + Sparge / FP8 | `32gb` | 133.7 s | 36.5 s | **170.2 s** | **3.25×** | 25.27 GiB |
+| INT8 AdaLN-128 + SpargeAttn（`stable`，限制 8 GB）+ FP8 VAE | INT8 + Sparge / 低显存 FP8 | `8gb` | — | — | **217.4 s** | **2.55×** | **7.13 GiB** |
 
 ```bash
 git clone --single-branch https://github.com/Tencent-Hunyuan/MovieRoll.git && cd MovieRoll
@@ -119,7 +134,7 @@ SageAttention 可将 DiT 采样速度提升约 **1.4×–1.5×**（已在 Hopper
 各架构最低 CUDA Toolkit 要求：Ampere（`8.0`/`8.6`，RTX 3090）≥ 12.0 · Hopper（`9.0`，H100/H200）≥ 12.3 · Ada（`8.9`，RTX 4090/4070 Ti）≥ 12.4 · Blackwell（`12.0`，RTX 5090/5080/5070 Ti）≥ 12.8。
 
 ```bash
-# PyTorch <= 2.13 可直接安装：
+# PyTorch 2.10–2.13 可直接安装：
 pip install -e ".[sage]" --no-build-isolation
 
 # 或从源码编译（指定架构或 PyTorch >= 2.14 时推荐）：
@@ -133,11 +148,31 @@ EXT_PARALLEL=4 MAX_JOBS=8 pip install . --no-build-isolation && cd ..
 
 </details>
 
+<details>
+<summary>⚡ 可选：SpargeAttn（稀疏注意力，进一步加速 1 分钟长视频生成）</summary>
+
+[SpargeAttn](https://github.com/thu-ml/SpargeAttn)（`spas_sage_attn`）可在 Ampere / Ada / Hopper / Blackwell 显卡上进一步加速长上下文 DiT 采样。推理时加上 `--attention-backend sparge --sparge-mode stable`（推荐：保持 clean KV 写入、KV 重建与多事件切换窗口为稠密注意力）。建议同时安装 `sage`，让这些稠密步骤也享受 SageAttention 加速。
+
+```bash
+# PyTorch 2.10–2.13 可直接同时安装 SageAttention 与 SpargeAttn：
+pip install -e ".[sage,sparge]" --no-build-isolation
+
+# 或从源码编译 SpargeAttn（指定架构或 PyTorch >= 2.14 时推荐）：
+git clone https://github.com/thu-ml/SpargeAttn.git && cd SpargeAttn
+git checkout ae5b629
+# 若使用 PyTorch >= 2.14（ATen 头文件要求 C++20）：
+#   sed -i 's/-std=c++17/-std=c++20/g' setup.py
+# 可选：指定显卡架构加速编译（4090 填 "8.9"，5090 填 "12.0"，H100/H200 填 "9.0"）
+EXT_PARALLEL=4 MAX_JOBS=8 pip install . --no-build-isolation && cd ..
+```
+
+</details>
+
 ### 🧱 下载权重
 
 MovieRoll 权重同时托管于 Hugging Face（[yunyangge/MovieRoll](https://huggingface.co/yunyangge/MovieRoll)）与魔搭社区 ModelScope（[beihai123/MovieRoll](https://modelscope.cn/models/beihai123/MovieRoll)）。从 Hugging Face 下载前请先同意仓库的访问条款，并通过 `hf auth login` 登录。
 
-**1. 下载一个 MovieRoll 模型。** 将 `MODEL` 设为 `base`、`distilled/t2v` 或 `distilled/i2v`：
+**1. 下载一个 MovieRoll 模型。** 将 `MODEL` 设为 `base`、`distilled/t2v`、`distilled/i2v`、`distilled/t2v-int8` 或 `distilled/i2v-int8`：
 
 ```bash
 MODEL=distilled/t2v
@@ -167,7 +202,9 @@ ckpts/
     ├── base/                    # 按需下载
     └── distilled/
         ├── t2v/                 # 按需下载
-        └── i2v/                 # 按需下载
+        ├── i2v/                 # 按需下载
+        ├── t2v-int8/            # 可选预量化 INT8 权重（仅供推理）
+        └── i2v-int8/            # 可选预量化 INT8 权重（仅供推理）
 ```
 
 所选模型目录应包含 `config.json` 和 `model.safetensors`。配置文件提供该模型的默认采样参数；仓库内的参考配置见 [`movieroll/configs/models/`](./movieroll/configs/models)。训练所需的初始化权重见 [训练文档](./docs/TRAINING_CN.md)。
@@ -208,6 +245,32 @@ python generate_movieroll.py \
 
 输出文件：`./outputs/samples/default/rank0_sample_0.mp4`。
 
+<a id="int8-8gb"></a>
+
+### 消费级显卡加速与 8 GB 推理
+
+**方案 A — BF16 无损快路径（16–32 GB 显卡，开箱即用）：** 直接使用下载的官方 BF16 蒸馏权重，配合 `--sp-size 1` 与默认的 `--vram-mode auto`，即可自动启用 BF16 融合算子、双槽异步卸载与无分块融合流式 VAE；若已安装 SageAttention，加上 `--attention-backend sage` 可进一步提速。
+
+**方案 B — 离线 INT8 + SpargeAttn（12–32 GB 极速，8 GB 显卡推荐）：** 安装与显卡和 PyTorch 匹配的 SageAttention 与 [SpargeAttn](https://github.com/thu-ml/SpargeAttn)（`spas_sage_attn`），可直接从 Hugging Face 或魔搭社区 ModelScope 下载预量化目录 `distilled/t2v-int8` / `distilled/i2v-int8`，也可在本地 CPU 上运行一次 `quantize_int8` 生成（**仅供推理**，训练入口会自动拒绝加载）。同一份量化目录可通用于 `8gb`–`32gb` 单卡与多卡序列并行。
+
+```bash
+# 1. 直接下载预量化权重（或按下方命令在本地 CPU 离线转换）：
+# hf download yunyangge/MovieRoll --include "distilled/t2v-int8/*" --local-dir ./ckpts/movieroll
+python -m movieroll.scripts.quantize_int8 \
+  --input ckpts/movieroll/distilled/t2v \
+  --output ckpts/movieroll/distilled/t2v-int8 --device cpu --adaln-rank 128
+
+# 2. 生成 1 分钟（1,441 帧）视频（任意显卡可用 --vram-mode auto，8 GB 也可显式指定 --vram-mode 8gb）
+python generate_movieroll.py \
+  --model ckpts/movieroll/distilled/t2v-int8 --sp-size 1 \
+  --prompt "A climber ascends an indoor climbing wall as the camera follows her." \
+  --seed 3374 --video-length 1441 --vram-mode auto \
+  --attention-backend sparge --sparge-mode stable --vae-conv-mode auto \
+  --output-dir ./outputs
+```
+
+8 GB 档请保持关闭 `--stream-playback`，以便在 VAE 解码前释放 DiT 显存；边生成边播放需要两者同时驻留，至少需要 12 GB 显存。
+
 <a id="inference-options"></a>
 
 ## ⚙️ 推理参数
@@ -224,13 +287,16 @@ python generate_movieroll.py \
 --height 480 --width 864           # 分辨率，16 的倍数
 --seed 930                         # --prompt / --prompt-list 的噪声种子（默认取 --global-seed 930）；CSV 每行使用自己的 seed 列
 --context-noise 0.15               # 给缓存的历史帧加的噪声，默认取自模型的 config：base 0.05，distilled/t2v 0.15，distilled/i2v 0
---attention-backend fa3            # fa3，或 sage（SageAttention，快约 1.4 倍）
+--vram-mode auto                   # auto | 8gb | 12gb | 16gb | 24gb | 32gb | off（单卡 distilled 显存档位）
+--attention-backend auto           # auto（FA3 -> FA2 -> SDPA），或显式指定 fa3 | fa2 | sdpa | sage | sparge
+--sparge-mode stable               # stable（分层稀疏 + 稠密 KV/切事件保护）或 uniform（配合 --sparge-topk 0.35）
+--vae-conv-mode auto               # auto | fp8 | cudnn | eager（融合 FP16 流式 VAE 的卷积模式）
 --vae-parallel-mode none           # 设为 sp 时，VAE 解码（PS-VAE）会分摊到每个序列并行组的各张卡上
 --sp-size 8                        # 序列并行组大小；八卡推理设为 8，单卡设为 1
 --shard-world 8                    # FSDP 分片组大小；必须整除卡数（不足 8 张卡时设成卡数）
 --num-videos-per-prompt 1          # 每条 prompt 生成几个视频，每个视频的噪声都不同
 --output-type video                # video（mp4）、pt（解码后的张量）或 latent（仅 distilled）
---stream-playback false            # 每个 chunk 定稿即解码写出，生成过程中即可播放（仅 distilled）
+--stream-playback false            # 边生成边写入 MP4，仅限 distilled，至少 12 GB 显存，不能与 PS-VAE 同用
 --output-dir ./outputs             # 视频的输出目录
 ```
 
@@ -295,10 +361,12 @@ HunyuanVideo-1.5 480p T2V
 - [Rolling Forcing](https://github.com/TencentARC/RollingForcing)
 - [FlashAttention](https://github.com/Dao-AILab/flash-attention)
 - [SageAttention](https://github.com/thu-ml/SageAttention)
+- [SpargeAttn](https://github.com/thu-ml/SpargeAttn)
 - [SGLang](https://github.com/sgl-project/sglang)
 - [vLLM-Omni](https://github.com/vllm-project/vllm-omni)
 - [Qwen2.5-VL](https://github.com/QwenLM/Qwen2.5-VL)
 - [Glyph-ByT5](https://github.com/AIGText/Glyph-ByT5)
+- [ResearchBoost-Agent](https://github.com/DAGroup-PKU/ResearchBoost-Agent)
 
 ## ⭐ Star History
 

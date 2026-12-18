@@ -38,7 +38,7 @@ Reference: [FLUX] https://github.com/black-forest-labs/flux/blob/main/src/flux/m
 
 import warnings
 from dataclasses import dataclass, field
-from typing import Dict, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Dict, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -50,6 +50,7 @@ from diffusers.models.modeling_utils import ModelMixin
 from einops import rearrange
 from torch import Tensor, nn
 
+from movieroll.commons.kernels import optional_kernel_errors, supports_inference_kernels
 from movieroll.commons.offload import get_gpu_memory
 from movieroll.models.autoencoders.causal_vae import (
     Conv3d,
@@ -60,6 +61,9 @@ from movieroll.models.autoencoders.causal_vae import (
 )
 from movieroll.models.autoencoders.row_shard import RowShard
 from movieroll.models.autoencoders.vae_loader import DiagonalGaussianDistribution
+
+if TYPE_CHECKING:
+    from .streaming_kernels import DecoderKernels
 
 # Default latent-frame budget for EXACT streaming attention: up to this many latent frames the
 # bottleneck attention keeps the full history, beyond it it becomes LOCAL, a sliding window over the most
@@ -87,6 +91,7 @@ class AttentionTCache:
     value: Optional[torch.Tensor] = None
     num_frames: int = 0
     storage: Optional[torch.Tensor] = None
+    scores: Optional[torch.Tensor] = None
 
     def append(self, key, value, frames, max_frames):
         hw = key.shape[-2] // frames
@@ -121,16 +126,18 @@ class EncoderStreamState(TemporalStreamState):
 
 @dataclass
 class DecoderStreamState(TemporalStreamState):
+    kernels: Optional["DecoderKernels"] = None
     row_shard: Optional[RowShard] = None
     host_frames: Dict[str, Tensor] = field(default_factory=dict)
 
-    def move_conv_caches(self, device):
-        """Reuse each tile's pinned history once the temporal kernel is full."""
-        for name, cache in self.conv_caches.items():
+    def move_conv_caches(self, device, keys=None):
+        """Reuse pinned CPU history for a tile or a single residual block."""
+        for name in (self.conv_caches if keys is None else keys):
+            cache = self.conv_caches[name]
             frames = cache.frames
             if frames is None:
                 continue
-            if device == 'cpu' and frames.is_cuda:
+            if torch.device(device).type == "cpu" and frames.is_cuda:
                 host = self.host_frames.get(name)
                 if host is None or host.shape != frames.shape:
                     host = self.host_frames[name] = torch.empty_like(frames, device='cpu', pin_memory=True)
@@ -285,9 +292,16 @@ class AttnBlock(nn.Module):
         return x + self.proj_out(self.attention(x))
 
     def forward_stream(
-        self, x: Tensor, cache: AttentionTCache, max_frames: Optional[int] = None, *, tiled: bool = False
+        self, x: Tensor, cache: AttentionTCache, max_frames: Optional[int] = None, *, tiled: bool = False, kernels=None
     ) -> Tuple[Tensor, AttentionTCache]:
-        h_ = self.norm(x)
+        if kernels and x.size(2) > 1:
+            # Frame-at-a-time attention avoids a causal mask over the entire history.
+            frames = []
+            for frame in x.split(1, dim=2):
+                decoded, cache = self.forward_stream(frame, cache, max_frames, kernels=kernels)
+                frames.append(decoded)
+            return torch.cat(frames, dim=2), cache
+        h_ = kernels.normalize(self.norm, x, swish=False) if kernels else self.norm(x)
         q = self.q(h_)
         k = self.k(h_)
         v = self.v(h_)
@@ -301,7 +315,7 @@ class AttnBlock(nn.Module):
         if cache.key is not None and (cache.key.shape[-1] != c or cache.key.shape[-2] % hw != 0):
             raise RuntimeError("attention T-cache channel/HW mismatch with input")
         past_tokens = cache.num_frames * hw
-        fixed = tiled and max_frames is not None and cache.num_frames + f <= max_frames
+        fixed = (tiled or kernels is not None) and max_frames is not None and cache.num_frames + f <= max_frames
         if fixed:
             cache.append(k_cur, v_cur, f, max_frames)
             all_k, all_v = cache.key, cache.value
@@ -312,10 +326,31 @@ class AttnBlock(nn.Module):
             all_k = k_cur
             all_v = v_cur
 
-        mask = None
-        if not tiled or f > 1:
-            mask = prepare_streaming_attention_mask(f, past_tokens, hw, x.dtype, x.device)[None, None]
-        out = nn.functional.scaled_dot_product_attention(q, all_k, all_v, attn_mask=mask)
+        if kernels:
+            with torch.autocast("cuda", enabled=False):
+                q0, k0_t, v0 = q[0] * (c ** -0.5), all_k[0].transpose(1, 2), all_v[0]
+                q_len, k_len = q0.size(1), v0.size(1)
+                # Reuse a bounded workspace as the KV history grows.
+                if fixed and cache.scores is None:
+                    cache.scores = q0.new_empty((1, 128, max_frames * hw))
+                scores = cache.scores if fixed else q0.new_empty((1, min(128, q_len), k_len))
+                out0 = q0.new_empty((1, q_len, c))
+                for start in range(0, q_len, 128):
+                    end = min(start + 128, q_len)
+                    # CUDA _softmax.out writes packed rows even for a strided output.
+                    sc = scores.view(-1)[:(end - start) * k_len].view(1, end - start, k_len)
+                    torch.bmm(q0[:, start:end], k0_t, out=sc)
+                    torch.ops.aten._softmax.out(sc, -1, False, out=sc)
+                    # Correct FP16 probability rounding after the value product.
+                    mass = sc.sum(dim=-1, keepdim=True, dtype=torch.float32)
+                    torch.bmm(sc, v0, out=out0[:, start:end])
+                    out0[:, start:end].div_(mass)
+                out = out0[None]
+        else:
+            mask = None
+            if not tiled or f > 1:
+                mask = prepare_streaming_attention_mask(f, past_tokens, hw, x.dtype, x.device)[None, None]
+            out = nn.functional.scaled_dot_product_attention(q, all_k, all_v, attn_mask=mask)
         out = rearrange(out, "b 1 (f h w) c -> b c f h w", f=f, h=h, w=w, c=c, b=b)
 
         if fixed:
@@ -367,15 +402,23 @@ class ResnetBlock(nn.Module):
     def forward_stream(
         self, x: Tensor, state: TemporalStreamState, prefix: str, shard: Optional[RowShard] = None
     ) -> Tensor:
-        h = self.norm1(x)
-        h = swish(h)
-        key1 = f"{prefix}.conv1"
-        h, state.conv_caches[key1] = self.conv1.forward_stream(h, state.conv_caches[key1], shard)
+        key1, key2 = f"{prefix}.conv1", f"{prefix}.conv2"
+        kernels = getattr(state, "kernels", None)
+        if kernels:
+            if (x.size(2) >= 2 and self.in_channels == self.out_channels
+                    and all(state.conv_caches[key].frames is not None and state.conv_caches[key].frames.size(2) == 2
+                            for key in (key1, key2))):
+                return kernels.residual(self, x, state, prefix)
+            h, state.conv_caches[key1] = kernels.convolution(
+                self.conv1, kernels.normalize(self.norm1, x), state.conv_caches[key1])
+            h, state.conv_caches[key2] = kernels.convolution(
+                self.conv2, kernels.normalize(self.norm2, h), state.conv_caches[key2])
+        else:
+            h = swish(self.norm1(x))
+            h, state.conv_caches[key1] = self.conv1.forward_stream(h, state.conv_caches[key1], shard)
 
-        h = self.norm2(h)
-        h = swish(h)
-        key2 = f"{prefix}.conv2"
-        h, state.conv_caches[key2] = self.conv2.forward_stream(h, state.conv_caches[key2], shard)
+            h = swish(self.norm2(h))
+            h, state.conv_caches[key2] = self.conv2.forward_stream(h, state.conv_caches[key2], shard)
 
         if self.in_channels != self.out_channels:
             x = self.nin_shortcut(x)  # 1x1x1 conv, per-position, no T-cache needed
@@ -527,7 +570,12 @@ class UpsampleDCAE(nn.Module):
         self, x: Tensor, state: TemporalStreamState, prefix: str, shard: Optional[RowShard] = None
     ) -> Tensor:
         conv_key = f"{prefix}.conv"
-        h, state.conv_caches[conv_key] = self.conv.forward_stream(x, state.conv_caches[conv_key], shard)
+        if state.kernels:
+            h, state.conv_caches[conv_key] = state.kernels.convolution(self.conv, x, state.conv_caches[conv_key])
+            if not self.add_temporal_upsample or state.first_frame_done[prefix]:
+                return state.kernels.upsample(self, x, h)
+        else:
+            h, state.conv_caches[conv_key] = self.conv.forward_stream(x, state.conv_caches[conv_key], shard)
 
         if not self.add_temporal_upsample:
             # spatial-only: r1 == 1 keeps T; no first-frame phase.
@@ -735,13 +783,16 @@ class Decoder(nn.Module):
     def forward_stream(self, z: Tensor, state: DecoderStreamState, *, stop_level=None) -> Tensor:
         # z to block_in
         repeats = self.block_out_channels[0] // (self.z_channels)
-        hc, state.conv_caches["conv_in"] = self.conv_in.forward_stream(z, state.conv_caches["conv_in"])
+        if state.kernels:
+            hc, state.conv_caches["conv_in"] = state.kernels.convolution(self.conv_in, z, state.conv_caches["conv_in"])
+        else:
+            hc, state.conv_caches["conv_in"] = self.conv_in.forward_stream(z, state.conv_caches["conv_in"])
         h = hc + z.repeat_interleave(repeats=repeats, dim=1)
 
         # middle
         h = self.mid.block_1.forward_stream(h, state, "mid.block_1")
         h, state.attention_caches["mid.attn_1"] = self.mid.attn_1.forward_stream(
-            h, state.attention_caches["mid.attn_1"], state.max_attention_cache_frames, tiled=stop_level is not None
+            h, state.attention_caches["mid.attn_1"], state.max_attention_cache_frames, tiled=stop_level is not None, kernels=state.kernels
         )
         h = self.mid.block_2.forward_stream(h, state, "mid.block_2")
 
@@ -751,24 +802,47 @@ class Decoder(nn.Module):
         if shard is not None:
             h = shard.local_rows(h)
 
+        if state.kernels and state.kernels.low_memory and stop_level is None:
+            h = self.forward_stream_up(h, state, stop_level=2)
+            return self._forward_stream_low_memory(h, state)
         return self.forward_stream_up(h, state, stop_level=stop_level)
+
+    def _forward_stream_low_memory(self, h, state):
+        """After temporal upsampling, decode frame pairs in order with shared causal history."""
+        pairs = [self.forward_stream_up(pair, state, start_level=2) for pair in h.split(2, dim=2)]
+        return torch.cat(pairs, dim=2)
+
+    def _forward_resblock_stream(self, h, state, level, index):
+        """Stage just one high-resolution residual block's FP16 history at a time."""
+        prefix = f"up.{level}.block.{index}"
+        block = self.up[level].block[index]
+        kernels = state.kernels
+        if level < 3 or not kernels or not kernels.low_memory or kernels.mode == "fp8":
+            return block.forward_stream(h, state, prefix, state.row_shard)
+        keys = (prefix + ".conv1", prefix + ".conv2")
+        state.move_conv_caches(h.device, keys)
+        h = block.forward_stream(h, state, prefix, state.row_shard)
+        state.move_conv_caches("cpu", keys)
+        return h
 
     def forward_stream_up(self, h: Tensor, state: DecoderStreamState, start_level=0, stop_level=None) -> Tensor:
         """Run an interval of upsampling levels, including the output head only on the final interval."""
         shard = state.row_shard
         for i_level in range(start_level, stop_level if stop_level is not None else len(self.up)):
             for i_block in range(self.num_res_blocks + 1):
-                h = self.up[i_level].block[i_block].forward_stream(h, state, f"up.{i_level}.block.{i_block}", shard)
+                h = self._forward_resblock_stream(h, state, i_level, i_block)
             if hasattr(self.up[i_level], "upsample"):
                 h = self.up[i_level].upsample.forward_stream(h, state, f"up.{i_level}.upsample", shard)
 
         if stop_level is not None:
             return h
 
-        # end
-        h = self.norm_out(h)
-        h = swish(h)
-        h, state.conv_caches["conv_out"] = self.conv_out.forward_stream(h, state.conv_caches["conv_out"], shard)
+        if state.kernels:
+            h = state.kernels.normalize(self.norm_out, h)
+            h, state.conv_caches["conv_out"] = state.kernels.convolution(self.conv_out, h, state.conv_caches["conv_out"])
+        else:
+            h = swish(self.norm_out(h))
+            h, state.conv_caches["conv_out"] = self.conv_out.forward_stream(h, state.conv_caches["conv_out"], shard)
         return h
 
 
@@ -857,6 +931,7 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
         self.streaming_max_attention_cache_frames: Optional[int] = DEFAULT_STREAMING_EXACT_ATTENTION_FRAMES
         self._streaming_encode_state: Optional[EncoderStreamState] = None
         self._streaming_decode_state: Optional[DecoderStreamState] = None
+        self._decode_kernels = None
         self._decode_stream_tile_states: Dict[Tuple[int, int], DecoderStreamState] = {}
         self._parallel_decode_group: Optional[dist.ProcessGroup] = None
 
@@ -868,6 +943,69 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
 
     def enable_spatial_tiling(self, use_tiling: bool = True):
         self.use_spatial_tiling = use_tiling
+
+    def _apply(self, fn, recurse=True):
+        # Invalidate stream history before restoring weights for a move or cast.
+        self.clear_cache()
+        self._restore_fp16_decoder()
+        return super()._apply(fn, recurse=recurse)
+
+    def train(self, mode=True):
+        if mode:
+            self.clear_cache()
+            self._restore_fp16_decoder()
+        return super().train(mode)
+
+    def state_dict(self, *args, **kwargs):
+        if self._decode_kernels is not None and self._decode_kernels.originals:
+            raise RuntimeError("Restore FP16 decoder (e.g. call vae.cpu() or disable fast decode) before saving state_dict()")
+        return super().state_dict(*args, **kwargs)
+
+    def enable_fast_decode(self, conv_mode="auto", *, low_memory=False):
+        """Opt in to the 480p FP16 decoder for a dedicated inference instance."""
+        self._require_no_decode_stream("enable fast decode")
+        if conv_mode not in ("auto", "fp8", "fp16", "cudnn"):
+            raise ValueError(f"unknown VAE convolution mode: {conv_mode}")
+        if self.training or any(p.requires_grad for p in self.decoder.parameters()):
+            self._restore_fp16_decoder()
+            return False
+        weight = self.decoder.conv_in.conv.weight
+        fp8 = weight.is_cuda and torch.cuda.get_device_capability(weight.device) >= (8, 9)
+        if conv_mode == "fp8" and weight.is_cuda and not fp8:
+            raise ValueError("FP8 VAE decoding requires SM89 or newer")
+        if conv_mode == "auto":
+            conv_mode = "fp8" if fp8 else "fp16"
+        if (not supports_inference_kernels(weight.device) or weight.dtype != torch.float16
+                or tuple(self.decoder.block_out_channels) != (1024, 1024, 512, 256, 128)
+                or (self.ffactor_temporal, self.ffactor_spatial, self.decoder.z_channels) != (4, 16, 32)
+                or not self.config.upsample_match_channel):
+            self._restore_fp16_decoder()
+            return False
+        try:
+            from . import streaming_kernels
+
+            # A successful import alone doesn't imply a working CUDA compiler.
+            streaming_kernels.probe(weight.device)
+        except torch.OutOfMemoryError:
+            raise
+        except optional_kernel_errors():
+            self._restore_fp16_decoder()
+            return False
+        if self._decode_kernels is not None:
+            if (self._decode_kernels.mode == conv_mode and self._decode_kernels.device == weight.device
+                    and self._decode_kernels.low_memory == low_memory):
+                return True
+            self._restore_fp16_decoder()
+        nn.utils.convert_conv3d_weight_memory_format(self.decoder, torch.channels_last_3d)
+        self._decode_kernels = streaming_kernels.DecoderKernels(self.decoder, conv_mode, low_memory=low_memory)
+        return True
+
+    def _restore_fp16_decoder(self, state=None):
+        if self._decode_kernels is not None:
+            self._decode_kernels.restore(state)
+            if state is not None:
+                state.kernels = None
+            self._decode_kernels = None
 
     def enable_streaming_spatial_tiling(self, use_tiling: bool = True):
         if use_tiling != self.use_streaming_spatial_tiling:
@@ -1068,8 +1206,11 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
         return AutoencoderKLOutput(latent_dist=posterior)
 
     def decode(self, z: Tensor, return_dict: bool = True, *, streaming_mode: bool = False):
+        if z.ndim != 5 or z.size(1) != self.decoder.z_channels:
+            raise ValueError(f"expected [B, {self.decoder.z_channels}, T, H, W] latents, got {tuple(z.shape)}")
         if streaming_mode:
             return self._decode_stream_public(z, return_dict)
+        self._restore_fp16_decoder(self._streaming_decode_state)
 
         def _decode(z):
             if self.use_temporal_tiling and z.shape[-3] > self.tile_latent_min_tsize:
@@ -1091,7 +1232,7 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
 
     # -------------------------- streaming API --------------------------
     def clear_cache(self) -> None:
-        """Release both the encode and decode streaming state."""
+        """Drop per-stream history while keeping prepared decoder weights for the next sample."""
         self._streaming_encode_state = None
         self._streaming_decode_state = None
         self._decode_stream_tile_states.clear()
@@ -1255,15 +1396,18 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
 
         state = self._streaming_decode_state
         if state is None:
-            if z.ndim != 5:
-                raise ValueError(f"streaming decode expects a 5D tensor, got {tuple(z.shape)}")
             self._warn_if_tiling()
             state = self._create_stream_state(
                 self._decoder_stream_keys, z, DecoderStreamState
             )
             if self._parallel_decode_group is not None:
                 state.row_shard = RowShard.create(self._parallel_decode_group, z.shape[-2])
-            self._streaming_decode_state = state
+            elif (self._decode_kernels and not self.use_streaming_spatial_tiling and z.is_cuda
+                  and (not torch.is_autocast_enabled("cuda") or torch.get_autocast_dtype("cuda") == torch.float16)
+                  and z.dtype == torch.float16 and z.shape[0] == 1 and z.shape[-2:] == (30, 54)
+                  and self.decoder.conv_in.conv.weight.dtype == torch.float16
+                  and state.max_attention_cache_frames == DEFAULT_STREAMING_EXACT_ATTENTION_FRAMES):
+                state.kernels = self._decode_kernels
 
         self._validate_chunk_metadata(z, state, "decode")
 
@@ -1272,10 +1416,19 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
         is_first = state.input_frames_seen == 0
         expected = (T_in - 1) * ft + 1 if is_first else T_in * ft
 
+        if state.kernels and (T_in > 2 or state.input_frames_seen + T_in > state.max_attention_cache_frames):
+            state.kernels = None
+        if state.kernels is None:
+            self._restore_fp16_decoder(state)
         if self.use_streaming_spatial_tiling and state.row_shard is None and max(z.shape[-2:]) > self.tile_latent_min_size:
             decoded = self.spatial_tiled_decode(z, stream_state=state)
         else:
-            decoded = self.decoder.forward_stream(z, state)
+            try:
+                decoded = self.decoder.forward_stream(z, state)
+            except Exception:
+                # A later shape specialization can still fail. Never reuse partially advanced caches.
+                self.clear_cache()
+                raise
         if state.row_shard is not None:
             decoded = state.row_shard.gather_rows(decoded)
         if decoded.shape[2] != expected:
@@ -1283,6 +1436,7 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
                 f"streaming decode produced {decoded.shape[2]} pixel frames, expected {expected} (T_in={T_in})"
             )
         state.input_frames_seen += T_in
+        self._streaming_decode_state = state
 
         if not return_dict:
             return (decoded,)

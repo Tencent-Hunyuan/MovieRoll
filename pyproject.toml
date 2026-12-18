@@ -10,8 +10,8 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "Tencent Hunyuan Community License; see LICENSE and NOTICE"}
 dependencies = [
-    "torch>=2.6.0",
-    "torchvision>=0.21.0",
+    "torch>=2.10.0",
+    "torchvision>=0.25.0",
     "diffusers==0.35.0",
     "transformers[accelerate,tiktoken]==4.57.1",
     "huggingface_hub[cli]==0.34.0",
@@ -35,7 +35,7 @@ train = [
     "wandb>=0.18.0",
     "webcolors<24",
 ]
-# Build helper for compiling CUDA extensions (FlashAttention / SageAttention)
+# Build helper for compiling CUDA extensions (FlashAttention / SageAttention / SpargeAttn)
 build = [
     "ninja",
     "setuptools>=68",
@@ -50,6 +50,12 @@ fa2 = [
 # Note: on PyTorch >= 2.14 (C++20 ATen headers), see README for building SageAttention from source.
 sage = [
     "sageattention @ git+https://github.com/thu-ml/SageAttention.git@eed55af",
+]
+#   pip install -e ".[sparge]" --no-build-isolation
+#   pip install -e ".[sage,sparge]" --no-build-isolation
+# Note: on PyTorch >= 2.14 (C++20 ATen headers), see README for building SpargeAttn from source.
+sparge = [
+    "spas-sage-attn @ git+https://github.com/thu-ml/SpargeAttn.git@ae5b629",
 ]
 all = [
     "movieroll[train,build]",

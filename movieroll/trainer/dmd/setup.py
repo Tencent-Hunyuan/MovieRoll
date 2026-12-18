@@ -359,7 +359,7 @@ class _DMDSetupBuilder:
         from movieroll.commons.streaming_config import streaming_config_from_stage_block
         from movieroll.models.transformers.model_configs import MODEL_CONFIG, load_model
         from movieroll.models.transformers.score_transformer import MovieRollScoreTransformer
-        from movieroll.utils.load import load_hunyuan_state_dict
+        from movieroll.utils.load import load_hunyuan_state_dict, validate_training_checkpoint
 
         if self.config.model_type not in MODEL_CONFIG:
             raise ValueError(f"unknown model_type: {self.config.model_type!r}")
@@ -378,6 +378,8 @@ class _DMDSetupBuilder:
             frozen: bool,
             load_weights: bool,
         ):
+            if load_weights:
+                validate_training_checkpoint(checkpoint)
             model_dtype = torch.bfloat16 if frozen else self.parameter_dtype
             if generator:
                 # The streaming generator goes through the shipped factory, which already checks the
@@ -405,7 +407,7 @@ class _DMDSetupBuilder:
                 # pre-check: the streaming blocks merge separate attn_q/k/v into attn_qkv inside their
                 # load hook, so comparing key sets up front would report false mismatches.
                 model = load_hunyuan_state_dict(
-                    model, str(checkpoint), logger=self.logger
+                    model, str(checkpoint), logger=self.logger, allow_inference_only=False
                 )
             model = model.to(dtype=model_dtype)
             if frozen:

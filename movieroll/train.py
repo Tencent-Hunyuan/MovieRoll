@@ -70,7 +70,10 @@ from movieroll.utils.fsdp import (
     fsdp_device_mesh,
 )
 from movieroll.utils.helpers import CycleStates, ScalarStates
-from movieroll.utils.load import get_no_split_modules, load_text_encoder, load_transformer
+from movieroll.utils.load import (
+    build_meta_transformer, get_no_split_modules, load_hunyuan_state_dict, load_text_encoder,
+    validate_training_checkpoint,
+)
 from movieroll.utils.logging import setup_logger
 from movieroll.utils.multitask_utils import get_multitask_mask
 from movieroll.commons.parallel_states import (
@@ -978,6 +981,8 @@ def print_training_configuration(cfg, logger, model, world_size, local_rank, ran
 
 
 def main(cfg: SFTConfig):
+    if not cfg.resume_checkpoint:
+        validate_training_checkpoint(cfg.dit_weight)
 
     # ============================= Setup ==============================
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -1062,24 +1067,15 @@ def main(cfg: SFTConfig):
         logger.info(f"--> wandb initialized, project: {cfg.wandb_project}, name: {cfg.wandb_exp_name}")
 
     # =========================== Build main model ===========================
-    logger.info(f"--> loading model from {cfg.dit_weight}")
-    # the master weight precision is a setting: fp32 or bf16
-    factor_kwargs = {'device': torch.device("cpu") if cfg.use_cpu_offload else device,
-                     'dtype': torch.float32 if cfg.master_weight_type == "fp32" else torch.bfloat16}
-
+    master_dtype = torch.float32 if cfg.master_weight_type == "fp32" else torch.bfloat16
     streaming_config = cfg.build_streaming_config()
-    factor_kwargs['streaming_config'] = streaming_config
     # Read back by sample_validation and create_transport. Nothing may mutate a field of it after this point:
     # the streaming wrappers cache by id(streaming_config) and never invalidate.
     cfg.streaming_config = streaming_config
 
-    model = load_transformer(
-        cfg.model_type,
-        cfg.dit_weight,
-        factor_kwargs,
-        logger,
-    )
-
+    model = build_meta_transformer(cfg.model_type, {"dtype": master_dtype, "streaming_config": streaming_config})
+    # The mapper, output head and conditioning embedding use the default construction dtype.
+    model.to(dtype=master_dtype)
     model.train()
 
     # One seed per SP group (rank // sp_size is the group index), so the whole RNG stream -- the timesteps and
@@ -1129,6 +1125,29 @@ def main(cfg: SFTConfig):
         f"  Total training parameters = {sum(p.numel() for p in model.parameters()) / 1e6} M"
     )
 
+    # ============================= Build FSDP =========================
+    logger.info(
+        f"--> Initializing FSDP with sharding strategy: {cfg.fsdp_sharding_strategy}"
+    )
+    no_split_modules = get_no_split_modules(model)
+    fsdp_mesh = fsdp_device_mesh(parallel_dims, world_mesh, cfg.fsdp_sharding_strategy)
+    logger.info(f"FSDP device mesh: {fsdp_mesh}")
+
+    if cfg.gradient_checkpointing:
+        apply_fsdp_checkpointing(
+            model, no_split_modules, cfg.selective_checkpointing
+        )
+
+    apply_fsdp2(
+        model=model,
+        dp_mesh=fsdp_mesh,
+        param_dtype=master_dtype,
+        reduce_dtype=torch.float32,
+        cpu_offload=cfg.use_cpu_offload,
+        reshard_after_forward_policy="default",
+    )
+    target_device = torch.device("cpu") if cfg.use_cpu_offload else device
+
     # ============================== resume ==============================
     init_steps = 0
     if cfg.resume_checkpoint:
@@ -1140,6 +1159,7 @@ def main(cfg: SFTConfig):
         (model, _scalar_states_list) = resume_training(
             model,
             cfg.resume_checkpoint,
+            target_device=target_device,
         )
 
         scalar_states = ScalarStates.from_pretrained(
@@ -1160,29 +1180,12 @@ def main(cfg: SFTConfig):
                 destroy_sequence_parallel_group()
             return
     else:
+        logger.info(f"--> loading model from {cfg.dit_weight}")
+        load_hunyuan_state_dict(
+            model, cfg.dit_weight, logger, target_device=target_device, allow_inference_only=False,
+        )
         scalar_states = ScalarStates(lr=cfg.learning_rate)
 
-    # ============================= Build FSDP =========================
-    logger.info(
-        f"--> Initializing FSDP with sharding strategy: {cfg.fsdp_sharding_strategy}"
-    )
-    no_split_modules = get_no_split_modules(model)
-    fsdp_mesh = fsdp_device_mesh(parallel_dims, world_mesh, cfg.fsdp_sharding_strategy)
-    logger.info(f"FSDP device mesh: {fsdp_mesh}")
-
-    if cfg.gradient_checkpointing:
-        apply_fsdp_checkpointing(
-            model, no_split_modules, cfg.selective_checkpointing
-        )
-
-    apply_fsdp2(
-        model=model,
-        dp_mesh=fsdp_mesh,
-        param_dtype=torch.float32 if cfg.master_weight_type == "fp32" else torch.bfloat16,
-        reduce_dtype=torch.float32,
-        cpu_offload=cfg.use_cpu_offload,
-        reshard_after_forward_policy="default",
-    )
     logger.info("--> model loaded")
 
     # hybrid with real replicas; a 1-D mesh holds distinct shards on every rank, and a single rank has no mesh

@@ -350,6 +350,7 @@ with — if you changed the streaming geometry or the step list, edit this `conf
 | Signal | Stage | Fix |
 |---|---|---|
 | `unknown key(s) [...]: a typo, or a setting that no longer exists` (①②) / `unknown ... fields are not allowed: [...]` (③④) | all | the validators whitelist keys; fix the name |
+| `Inference-only checkpoint (...) cannot be used for training` | all | INT8 / AdaLN-folded checkpoints from `quantize_int8.py` are inference-only (`validate_training_checkpoint`); point at a standard BF16/FP32 checkpoint |
 | `` `sample_n_frames` must be of the form 4n+1 ... try X or Y `` / `... latent frames, which is not a whole number of chunks of 4` | ①② | use a printed candidate, and re-encode latents to match |
 | `Stage2 video length must be positive and map exactly through the 4x temporal VAE` | ③ | a `16n+1` frame count |
 | `video_length must satisfy the 4n+1 pixel-frame rule` / `num_chunks must be divisible by rolling window size` / `pixel-to-latent mapping must be ...` | ④ | an `80n+1` frame count (whole windows of 5 chunks: 81, 161, 241, 721, ...), with `latent_frames = (video_length - 1) // 4 + 1` |
