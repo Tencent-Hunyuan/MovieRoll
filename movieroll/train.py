@@ -85,7 +85,7 @@ from movieroll.commons.parallel_states import (
     nccl_info,
 )
 from movieroll.utils.parallel_sync import sync_object_for_parallel_training, sync_random_states
-from movieroll.utils.prompt_csv import read_prompt_csv
+from movieroll.utils.prompt_csv import check_unique_samples, csv_output_names, read_prompt_csv
 from movieroll.utils.torch_utils import PRECISION_TO_TYPE, all_reduce_sum
 
 gc.set_threshold(7000, 100, 100)
@@ -709,6 +709,9 @@ def sample_validation(cfg, device, vae, text_encoder, model,
             csv_file_names = []
             base_images = None
             use_fixed_prompt = True
+            # resolved over the whole list, like --prompt-csv in generate: same parent directory names must not
+            # send two CSVs' samples to the same folder
+            output_names = csv_output_names(fixed_prompt_path)
             for pmt_path in fixed_prompt_path:
                 table = read_prompt_csv(pmt_path)
                 # table.input_images is dropped: SFT samples text-to-video only; an input_image column is ignored,
@@ -716,8 +719,10 @@ def sample_validation(cfg, device, vae, text_encoder, model,
                 prompts.extend(table.prompts)
                 seeds.extend(table.seeds)
                 indexs.extend(table.indexs)
-                csv_file_names.extend(table.csv_names)
+                csv_file_names.extend([output_names[pmt_path]] * len(table.prompts))
                 event_prompts_list.extend(table.event_prompts)
+
+            check_unique_samples(csv_file_names, indexs)
 
             total_samples = len(prompts)
             dp_degree = parallel_dims.dp_replicate * parallel_dims.dp_shard

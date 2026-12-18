@@ -47,6 +47,54 @@ def _reject(path, line, message):
     raise ValueError(f"{path}:{line}: {message}")
 
 
+def _qualified_parent(path):
+    """The CSV's parent directory as one output-safe path component, so two runs cannot share it."""
+    parent = os.path.normpath(os.path.dirname(os.path.abspath(path))).replace(":", "")
+    return "_".join(part for part in parent.split(os.sep) if part) or "csv"
+
+
+def csv_output_names(paths):
+    """Map each CSV path to the ``(folder_name, file_name)`` its samples are written under.
+
+    The folder starts as the CSV's immediate parent directory name -- readable, but ambiguous: two CSVs from
+    different directories that happen to share that name would write to the same `samples/` folder. Any
+    paths whose pair collides get the sanitized full parent path instead, so neither overwrites the other.
+    """
+    names = {}
+    for path in paths:
+        names.setdefault(
+            path,
+            (os.path.basename(os.path.dirname(path)), os.path.splitext(os.path.basename(path))[0]),
+        )
+
+    by_pair = {}
+    for path, pair in names.items():
+        by_pair.setdefault(pair, []).append(path)
+    for pair, group in by_pair.items():
+        if len(group) > 1:
+            for path in group:
+                names[path] = (_qualified_parent(path), pair[1])
+    return names
+
+
+def check_unique_samples(csv_names, indexs):
+    """Reject rows from different CSVs that would land on the same output file.
+
+    `read_prompt_csv` catches a repeated `index` within one file; across files the composed
+    `samples/<folder>/<name>/<index>.mp4` is what has to be unique, since the second write wins silently.
+    """
+    seen = set()
+    for (folder_name, file_name), index in zip(csv_names, indexs):
+        key = (folder_name, file_name, index)
+        if key in seen:
+            raise ValueError(
+                f"two --prompt-csv rows would both be written to "
+                f"samples/{folder_name}/{file_name}/{index}.mp4, so the second would overwrite the first; "
+                "pass each CSV once and keep `index` unique across them"
+            )
+        seen.add(key)
+
+
 def _check_header(pmt_path, names, event_cols, has_global=False, has_input_image=False):
     """Check the header names one sample's columns; return the columns every row must carry."""
     line = 1
