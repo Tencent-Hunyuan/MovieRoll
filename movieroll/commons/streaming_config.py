@@ -112,6 +112,12 @@ class StreamingConfig:
             raise ValueError(
                 f"cfg_min/cfg_max must be positive, got min={self.cfg_min}, max={self.cfg_max}"
             )
+        # cfg_max is the scale at high noise and cfg_min the scale at low noise, so an inverted pair would
+        # anneal the guidance in the wrong direction over the whole rollout instead of failing loudly.
+        if self.cfg_min > self.cfg_max:
+            raise ValueError(
+                f"cfg_min ({self.cfg_min}) must not exceed cfg_max ({self.cfg_max})"
+            )
 
         for name in (
             "context_noise_sigma_max", "context_noise_sigma_min", "inference_context_noise",
