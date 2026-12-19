@@ -112,7 +112,9 @@ def resolve_vram_policy(args, *, vram_bytes, world_size, use_fsdp):
             preset = replace(preset, tier=None)
     else:
         preset = VRAM_PRESETS[args.vram_mode]
-        vram_bytes = (preset.tier or OFFLOAD_AUTO_VRAM_GIB) * _GIB
+        # A tier is a nominal budget. "off" has no tier: keep the measured capacity so big cards stay un-tiled.
+        if preset.tier is not None:
+            vram_bytes = preset.tier * _GIB
 
     if preset.tier == 8 and args.stream_playback:
         raise ValueError(PLAYBACK_VRAM_ERROR)
