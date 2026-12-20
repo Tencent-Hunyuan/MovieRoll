@@ -179,6 +179,18 @@ MESSAGES = {
         "en": "Expected {expected} prompts separated by a line containing only '{delimiter}', found {found}.",
         "zh": "期望得到 {expected} 条 prompt（以仅包含 '{delimiter}' 的行分隔），实际得到 {found} 条。",
     },
+    "batch_inline": {
+        "en": "The delimiter '{delimiter}' must appear on a line by itself, with no extra text or spaces.",
+        "zh": "分隔符 '{delimiter}' 必须单独占一行，不能包含其他文字或空格。",
+    },
+    "batch_edge": {
+        "en": "The delimiter '{delimiter}' must only appear between prompts, never before the first or after the last.",
+        "zh": "分隔符 '{delimiter}' 只能出现在各条 prompt 之间，不能出现在第一条之前或最后一条之后。",
+    },
+    "batch_empty": {
+        "en": "Found an empty or whitespace-only prompt between delimiters.",
+        "zh": "两个分隔符之间缺少 prompt 或只有空白字符。",
+    },
     "length_label_zh": {
         "en": "{count} Chinese characters",
         "zh": "{count} 个汉字",
@@ -313,6 +325,18 @@ def validate_batch_response(
                 expected=expected_count, delimiter=EVENT_DELIMITER, found=len(parts),
             )
         ]
+
+    # split_batch_response discards empty parts, so a correct count can hide extra delimiters.
+    text = response_text or ""
+    if EVENT_DELIMITER in text:
+        if any(EVENT_DELIMITER in line and line != EVENT_DELIMITER for line in text.splitlines()):
+            errors.setdefault("structure", []).append(_message("batch_inline", lang, delimiter=EVENT_DELIMITER))
+        stripped = text.strip()
+        if stripped.startswith(EVENT_DELIMITER) or stripped.endswith(EVENT_DELIMITER):
+            errors.setdefault("structure", []).append(_message("batch_edge", lang, delimiter=EVENT_DELIMITER))
+        elif text.count(EVENT_DELIMITER) + 1 != len(parts):
+            errors.setdefault("structure", []).append(_message("batch_empty", lang))
+
     for index, part in enumerate(parts, 1):
         part_errors = validate_rewritten_prompt(part, check_length, lang=lang, **limits)
         if part_errors:
