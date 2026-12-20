@@ -89,6 +89,8 @@ class StreamingConfig:
             raise ValueError(f"chunk_size must be positive, got {chunk_size}")
         if self.window_size <= 0:
             raise ValueError(f"window_size must be positive, got {self.window_size}")
+        if self.max_num_latent_frames <= 0:
+            raise ValueError(f"max_num_latent_frames must be positive, got {self.max_num_latent_frames}")
 
         # HieraKV parameters; the upper bound (model depth) is checked when the transformer is built.
         if self.full_history_block_num < 0:
