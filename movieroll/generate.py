@@ -621,6 +621,10 @@ def _load_prompt_inputs(args, logger, dp_degree, dp_rank):
     _check_input_images(args, input_images)
     logger.info(f"Total inference samples: {len(prompts)}")
     total_samples = len(prompts)
+    if total_samples == 0:
+        raise ValueError(
+            "the --prompt-csv files contain no data rows: at least one data row is required to run inference"
+        )
     # total_samples must be divisible by dp_degree or the FSDP hooks deadlock
     if total_samples % dp_degree != 0:
         padding_size = dp_degree - total_samples % dp_degree
