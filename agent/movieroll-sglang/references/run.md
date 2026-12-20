@@ -187,7 +187,7 @@ correct implementations, not damage; judge those by eye.
 | `Ring Attention is only supported for flash attention or sage attention backend` (from SGLang) | `torch_sdpa` with `--ring-degree` | `fa` or `sage_attn` with the ring |
 | `--dit-precision fp16: the MovieRoll transformer runs in bf16 ...`, `... load a pre-quantized transformer ...`, `--vae-slicing splits a batch ...` | an unsupported precision, quantisation or VAE option | drop it |
 | an image-to-video run whose load log says `distilled chain, context noise 0.15` | the directory was built from `distilled/t2v` (text-to-video weights and settings) | build one from `distilled/i2v`; its log says `context noise 0` |
-| `... cannot be changed for MovieRoll under SGLang` from `assemble_model_dir` | the folder's config.json changes a setting SGLang fixes | only the context noise, KV recompute, `use_cfg` and AnnealCFG range can differ |
+| `... cannot be changed for the <chain> chain` from `assemble_model_dir` | the folder's config.json sets a key the selected chain does not read (e.g. `cfg_min` on distilled) or one SGLang fixes | only the context noise, KV recompute, `use_cfg` and AnnealCFG range can differ, and the message names the chain's own keys |
 | `unknown keys ['guidance_scale']` from `assemble_model_dir` | a folder `config.json` written before `guidance_scale` became `use_cfg` | replace it with `"use_cfg": true` (base) |
 | `MovieRoll has 16 attention heads, which --tp-size T x --ulysses-degree U = P does not divide` | topology | choose degrees whose product divides 16 |
 | startup refusal with FSDP + TP | both shard the same layers | pick one |

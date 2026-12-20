@@ -80,9 +80,10 @@ scheduler/            FlowMatchEulerDiscreteScheduler, shift 5.0, num_train_time
 ```
 
 A folder may differ from the built-in chain only in what MovieRoll's stages alone read, from the chain the pipeline
-builds once the directory is loaded: `context_noise`, `context_noise_enabled`, `inference_context_noise`, the three
-`kv_recompute_*` keys, `use_cfg` (base only: `false` runs one branch instead of two), `cfg_min`, `cfg_max`
-(`rolling/profiles.py`, `OVERRIDABLE`). Anything else that differs — size, steps, shift, geometry — is refused by the
+builds once the directory is loaded: the three `kv_recompute_*` keys (both chains); `context_noise_enabled`,
+`inference_context_noise`, `use_cfg` (base only: `false` runs one branch instead of two), `cfg_min`, `cfg_max`
+(base chain); `context_noise` (distilled chain). A key the other chain reads is refused too (`rolling/profiles.py`,
+`overridable_for`). Anything else that differs — size, steps, shift, geometry — is refused by the
 tool with the key named, because SGLang fixes those before the directory is read. A folder `config.json` still
 carrying the old `guidance_scale` key is refused as an unknown key; replace it with `use_cfg`. When the model loads,
 the worker logs `<chain> chain, context noise <sigma>` and the overrides it applied; check that line for an
