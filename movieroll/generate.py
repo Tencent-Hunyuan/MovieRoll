@@ -313,6 +313,7 @@ def parse_args(argv=None):
     parser.add_argument('--text-encoder-precision', type=str, default='fp16', choices=['fp32', 'bf16', 'fp16'])
 
     args = parser.parse_args(argv)
+    _check_num_videos_per_prompt(args.num_videos_per_prompt)
 
     sources = [args.prompt is not None, args.prompt_list is not None, args.prompt_csv is not None]
     if sum(sources) != 1:
@@ -422,6 +423,11 @@ def _check_seeds(global_seed, seed, sp_size):
             f"{highest_rank_seed} (global_seed + rank // sp_size), which is above {_MAX_SEED}; "
             f"lower --global-seed to at most {_MAX_SEED - (world_size - 1) // max(sp_size, 1)}"
         )
+
+
+def _check_num_videos_per_prompt(num_videos_per_prompt):
+    if num_videos_per_prompt < 1:
+        raise ValueError(f"--num-videos-per-prompt must be at least 1, got {num_videos_per_prompt}")
 
 
 def _check_resolution(height, width):
