@@ -26,7 +26,6 @@ cannot divide, and a sampling prompt CSV that is missing or lacks the columns th
 otherwise surface after 33 GB of weights have been loaded.
 """
 
-import csv
 import os
 from dataclasses import MISSING, dataclass, field, fields
 from typing import Any, List, Optional
@@ -35,6 +34,7 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from movieroll.commons.constants import BYT5_CKPT, BYT5_COLOR, BYT5_FONT, BYT5_GOOGLE, MODEL_TYPE
 from movieroll.commons.streaming_config import StreamingConfig
+from movieroll.utils.prompt_csv import read_prompt_csv
 
 __all__ = ["SFTConfig", "load_sft_config", "validate_sft_config"]
 
@@ -285,44 +285,12 @@ def _nearest_valid_frame_counts(chunk_size, around):
 
 
 def _check_sample_prompt_csv(path):
-    """Check a sampling prompt CSV in the format `movieroll.utils.prompt_csv` reads; return its row count.
-
-    Separate from that parser so the error names the file and the line of a malformed row. Every row needs
-    `index` and an integer `seed`, plus the prompt: the `event_<N>` columns when there is at least one,
-    otherwise `prompt`. `global_content_prompt` / `global_quality_prompt` are read when both exist; no other
-    column is read.
-    """
-    with open(str(path), encoding="utf-8-sig") as handle:
-        reader = csv.DictReader(handle)
-        names = reader.fieldnames or []
-        event_cols = [name for name in names if name.startswith("event_") and name[6:].isdigit()]
-        missing = [name for name in ("index", "seed") if name not in names]
-        if not event_cols and "prompt" not in names:
-            missing.append("prompt (or event_<N> columns)")
-        if missing:
-            raise ValueError(
-                f"SFT config: `sample_prompt_csv` {path} lacks the column(s) {missing}; its header is {names}"
-            )
-        if event_cols:
-            global_cols = [name for name in ("global_content_prompt", "global_quality_prompt") if name in names]
-            read_cols = ["index", "seed"] + event_cols + (global_cols if len(global_cols) == 2 else [])
-        else:
-            read_cols = ["index", "seed", "prompt"]
-
-        rows = 0
-        for row in reader:
-            try:
-                short = [name for name in read_cols if row[name] is None]
-                if short:
-                    raise ValueError(f"the row ends before the column(s) {short}")
-                int(row["seed"])
-            except (TypeError, ValueError, IndexError, KeyError) as error:
-                raise ValueError(
-                    f"SFT config: `sample_prompt_csv` {path} line {reader.line_num}: "
-                    f"{type(error).__name__}: {error}"
-                ) from error
-            rows += 1
-    return rows
+    """Check a sampling prompt CSV with the runtime reader and return its row count."""
+    try:
+        table = read_prompt_csv(str(path))
+    except ValueError as error:
+        raise ValueError(f"SFT config: `sample_prompt_csv` {error}") from error
+    return len(table.prompts)
 
 
 def validate_sft_config(cfg):
