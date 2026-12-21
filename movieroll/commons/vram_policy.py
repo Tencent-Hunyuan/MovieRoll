@@ -215,7 +215,7 @@ def plan_vae_decode(args, *, vram_bytes, free_bytes, decoder_only, sample_sizes,
         return fallback
 
     override = args.vae_stream_decode_max_chunk_size_override
-    if args.video_length > MAX_FAST_VIDEO_LENGTH or (override is not None and not 1 <= override <= limit):
+    if args.video_length > MAX_FAST_VIDEO_LENGTH or (override is not None and override > limit):
         return fallback
     if any(size != DISTILLED_480P_SIZE for size in sample_sizes):
         return fallback
