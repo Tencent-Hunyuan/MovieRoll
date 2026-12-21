@@ -107,9 +107,8 @@ def check_video_length(video_length: Any, chunk_size: int, distilled: bool, anch
 
 def frames_for_duration(seconds: float, fps: float, chunk_size: int) -> int:
     """The valid frame count closest to ``seconds`` at ``fps`` (``seconds * fps + 1`` rounded to whole chunks)."""
-    target = int(round(float(seconds) * float(fps))) + 1
     step = VAE_TEMPORAL * chunk_size
-    chunks = max(1, int(round((target - 1) / step)))
+    chunks = max(1, int(round(float(seconds) * float(fps) / step)))
     return chunks * step + 1
 
 
