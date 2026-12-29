@@ -125,6 +125,9 @@ class ScalarStates(BaseStates):
     epoch: dict = field(default_factory=lambda: defaultdict(int))
     train_steps: int = 0  # Accumulated training steps
     update_steps: int = 0  # Accumulated update steps
+    # lr_scheduler.step() calls actually taken: a NaN/Inf gradient skips the optimizer/scheduler step but
+    # still counts in update_steps, so only this counter stays aligned with the optimizer across a resume.
+    scheduler_steps: int = 0
     current_run_update_steps: int = 0  # Update steps in current run (Reset for every resume)
     consumed_samples_total: dict = field(default_factory=lambda: defaultdict(int))  # Accumulated consumed samples
     epoch_consumed_samples: dict = field(default_factory=lambda: defaultdict(int))  # Accumulated consumed samples
@@ -135,6 +138,22 @@ class ScalarStates(BaseStates):
     consumed_computations_total: float = 0        # Accumulated consumed computations of total
 
     lr: float = 0.0  # Current learning rate
+
+
+def resumed_lr_init_steps(scalar_states, raw_scalar_state):
+    """LR position a resumed run must rebuild its scheduler at (`last_epoch = position - 1`).
+
+    `scheduler_steps` counts the lr_scheduler.step() calls actually taken, so it equals the number of
+    optimizer steps even when NaN/Inf gradients skipped updates. Checkpoints written before that field
+    existed do not carry it; for them `update_steps` is the best available position (exact unless a step
+    was skipped before the save). `raw_scalar_state` is what `resume_training` returned: one dict per
+    rank, or a list of them -- every rank writes the same fields, so the first entry decides.
+    """
+    if isinstance(raw_scalar_state, list):
+        raw_scalar_state = raw_scalar_state[0]
+    if "scheduler_steps" in raw_scalar_state:
+        return scalar_states.scheduler_steps
+    return scalar_states.update_steps
 
 
 @dataclass

@@ -69,7 +69,7 @@ from movieroll.utils.fsdp import (
     broadcast_from_first_replica,
     fsdp_device_mesh,
 )
-from movieroll.utils.helpers import CycleStates, ScalarStates
+from movieroll.utils.helpers import CycleStates, ScalarStates, resumed_lr_init_steps
 from movieroll.utils.load import (
     build_meta_transformer, get_no_split_modules, load_hunyuan_state_dict, load_text_encoder,
     validate_training_checkpoint,
@@ -1169,9 +1169,11 @@ def main(cfg: SFTConfig):
             default_rank0_ss=False,
         )
         print(f'--> resume training scalar states {scalar_states}')
-        # The LR scheduler's last_epoch must be update_steps, not train_steps: lr_scheduler.step() runs once
-        # per update step, so with grad_accum > 1 train_steps would put the LR at the wrong position.
-        init_steps = scalar_states.update_steps  # resumed LR position (counted in update steps)
+        # The LR scheduler must resume at the number of steps it actually took, not at update_steps: a
+        # NaN/Inf gradient skips optimizer.step()/lr_scheduler.step() but the boundary still counts in
+        # update_steps. Legacy checkpoints fall back to update_steps (see resumed_lr_init_steps). Either
+        # way train_steps would be wrong: with grad_accum > 1 the scheduler steps once per update step.
+        init_steps = resumed_lr_init_steps(scalar_states, _scalar_states_list)
 
         if _reached_max_train_steps(scalar_states.update_steps, cfg.max_train_steps):
             logger.info(f"Resumed at update step {scalar_states.update_steps}, which already reaches "
@@ -1483,10 +1485,12 @@ def main(cfg: SFTConfig):
                           f"Grad norm: {grad_norm}, Loss: {current_loss:.6f}, Data type: {data_type}, "
                           f"Latent shape: {latents.shape}. Mean: {latents.mean()}. Max: {latents.max()}. Min: {latents.min()}")
                     # NaN/Inf grad: skip optimizer.step() and lr_scheduler.step(), so the LR does not drift
-                    # while the model is not being updated.
+                    # while the model is not being updated. The boundary still counts as an update step,
+                    # but not as a scheduler step, so a resume rebuilds the LR at the true optimizer count.
                 else:
                     optimizer.step()
                     lr_scheduler.step()
+                    scalar_states.add(scheduler_steps=1)
 
                 optimizer.zero_grad()
                 scalar_states.add(update_steps=1, current_run_update_steps=1)
