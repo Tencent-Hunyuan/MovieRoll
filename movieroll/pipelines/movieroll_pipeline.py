@@ -918,6 +918,9 @@ class MovieRollStreamingPipeline(DiffusionPipeline):
                 written into the KV cache once at timestep 0 and never denoised; ``None`` is text-to-video.
             timesteps:
                 An explicit denoising ladder instead of one derived from `num_inference_steps`.
+            output_type:
+                "latent" returns the raw latents, ``[B, C, T, h, w]``; anything else VAE-decodes them and
+                returns pixels normalised to [0, 1].
 
         Several videos per prompt come from calling this repeatedly with ONE shared generator, so each pass
         consumes the next draws.
@@ -1252,9 +1255,12 @@ class MovieRollStreamingPipeline(DiffusionPipeline):
                         self.vae.disable_tiling()
                         self.vae.tile_sample_min_size, self.vae.tile_latent_min_size = prev_tile_sizes
         else:
+            # The raw latents, untouched: the Stage-2 ODE validation decodes them itself after undoing
+            # scaling_factor / shift_factor, so the pixel normalisation must not apply on this branch.
             image = latents
 
-        image = (image / 2 + 0.5).clamp(0, 1)
+        if output_type != "latent":
+            image = (image / 2 + 0.5).clamp(0, 1)
         # we always cast to float32 as this does not cause significant overhead and is compatible with bfloat16
         image = image.cpu().float()
 

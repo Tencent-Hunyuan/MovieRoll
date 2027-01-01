@@ -335,8 +335,7 @@ def parse_args(argv=None):
         settings = dict(get_profile(mode), sampling_mode=mode)
     args.sampling_mode = settings["sampling_mode"]
     if args.sampling_mode == "base" and args.output_type == "latent":
-        # The base pipeline rescales its output as if it were pixels, (x / 2 + 0.5).clamp(0, 1), on the
-        # latent branch too, which destroys the latents; only distilled can export them.
+        # Only the distilled path writes a .pt; the base path has no latent export.
         raise ValueError("--output-type latent is only supported with --sampling-mode distilled")
     if args.stream_playback:
         if args.vram_mode == "8gb":
