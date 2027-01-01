@@ -198,6 +198,21 @@ class INT8Linear(nn.Module):
 
     def _float_linear(self, x, dtype):
         with torch.autocast(device_type=x.device.type, enabled=False):
+            # For short sequences the cost of expanding a whole projection to FP32
+            # dominates on Metal. Keep the activations in FP32 and fuse weight scaling.
+            if (x.device.type == "mps" and not torch.is_grad_enabled()
+                    and x.ndim and x.shape[-1] == self.in_features and 0 < x.numel() <= 256 * self.in_features
+                    and (self.in_features, self.out_features) in _WINDOW
+                    and self.weight.is_contiguous() and hasattr(torch, "_weight_int8pack_mm")):
+                rows = x.reshape(-1, self.in_features).float().contiguous()
+                try:
+                    y = torch._weight_int8pack_mm(rows, self.weight, self.weight_scale.float().contiguous())
+                except NotImplementedError:
+                    pass  # Older PyTorch builds may only register the CPU kernel.
+                else:
+                    if self.bias is not None:
+                        y.add_(self.bias.float())
+                    return y.view(*x.shape[:-1], self.out_features).to(dtype)
             weight = self.weight.float().mul_(self.weight_scale[:, None])
             bias = None if self.bias is None else self.bias.float()
             return F.linear(x.float(), weight, bias).to(dtype)
