@@ -73,3 +73,7 @@ exclude = ["sglang_movieroll*", "vllm_omni_movieroll*", "agent*", "docs*", "exam
 
 [tool.setuptools.package-data]
 movieroll = ["configs/**/*.yaml", "configs/**/*.json", "scripts/**/*.sh"]
+
+[tool.pytest.ini_options]
+# Let `pytest tests/...` import the in-tree package without installing it.
+pythonpath = ["."]
